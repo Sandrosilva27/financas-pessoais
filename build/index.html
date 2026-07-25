@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Controle Financeiro</title>
+    <meta name="description" content="Gerencie suas finanças pessoais com controle de despesas, renda e categorias.">
+    <meta name="theme-color" content="#0b1220">
+
+    <link rel="icon" type="image/png" href="logo.png">
+    <link rel="apple-touch-icon" href="logo.png">
+    <link rel="manifest" href="manifest.json">
+
+    <link rel="stylesheet" href="styles.css">
+    
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <!-- Chart.js -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <!-- Firebase -->
+    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-messaging-compat.js"></script>
+</head>
+<body>
+
+<!-- Toast Notifications -->
+<div id="toast-container"></div>
+
+<!-- Loading Overlay -->
+<div id="loading-overlay">
+    <div class="spinner"></div>
+</div>
+
+<!-- ===== LOGIN SCREEN ===== -->
+<div id="login-screen">
+    <div class="login-box">
+        <div class="login-icon">
+            <i data-lucide="wallet"></i>
+        </div>
+        <h1>Controle Financeiro</h1>
+        <div class="input-container">
+            <span class="input-icon"><i data-lucide="mail"></i></span>
+            <input type="email" id="loginEmail" placeholder="E-mail">
+        </div>
+        <div class="input-container">
+            <span class="input-icon"><i data-lucide="lock"></i></span>
+            <input type="password" id="loginPass" placeholder="Senha">
+        </div>
+        <button id="btnLogin" class="btn-login">
+            <i data-lucide="log-in"></i>
+            Acessar Painel
+        </button>
+        <!-- Registro removido conforme solicitado -->
+    </div>
+</div>
+
+<!-- ===== MAIN APP ===== -->
+<div class="container" id="app">
+    <div class="header">
+        <h2 id="appTitle">
+            <i data-lucide="wallet"></i>
+            <span id="titleText">Sandro</span>
+        </h2>
+        <div class="header-actions">
+            <label class="switch" title="Modo Desktop">
+                <input type="checkbox" id="pcModeToggle">
+                <span class="slider"></span>
+            </label>
+            <button id="btnLogout" class="btn-logout">
+                <i data-lucide="log-out"></i>
+                Sair
+            </button>
+        </div>
+    </div>
+
+    <input type="month" id="monthPicker" class="month-selector">
+
+    <div class="balance-card">
+        <div class="balance-label">SALDO DISPONÍVEL</div>
+        <div class="balance-value" id="balance">R$ 0,00</div>
+        <div class="balance-summary">
+            <div class="summary-item income">
+                <i data-lucide="trending-up"></i>
+                <span>Renda: <strong id="incomeDisplay">R$ 0,00</strong></span>
+            </div>
+            <div class="summary-item expense">
+                <i data-lucide="trending-down"></i>
+                <span>Gastos: <strong id="expenseDisplay">R$ 0,00</strong></span>
+            </div>
+        </div>
+    </div>
+
+    <div class="pc-grid-master">
+        <div class="column-left">
+            <div class="income-section">
+                <h3 class="section-title">
+                    <i data-lucide="banknote"></i>
+                    Renda Mensal
+                </h3>
+                <div class="income-grid">
+                    <input type="number" id="incomeInput" placeholder="Sua Renda (R$)">
+                    <button id="btnSetIncome" class="btn-income">
+                        <i data-lucide="check"></i>
+                        DEFINIR
+                    </button>
+                </div>
+            </div>
+
+            <div class="form-section">
+                <h3 class="section-title">
+                    <i data-lucide="plus-circle"></i>
+                    Nova Despesa
+                </h3>
+                <div class="form-grid">
+                    <input type="text" id="nameInput" placeholder="Descrição" class="full-width">
+                    <input type="number" id="valueInput" placeholder="Valor R$">
+                    <input type="date" id="dateInput">
+                    <select id="categoryInput" class="full-width">
+                        <option value="Moradia">Moradia</option>
+                        <option value="Alimentação">Alimentação</option>
+                        <option value="Transporte">Transporte</option>
+                        <option value="Lazer">Lazer</option>
+                        <option value="Fatura">Fatura</option>
+                        <option value="Boleto">Boleto</option>
+                        <option value="Empréstimos">Empréstimos</option>
+                        <option value="Compras Online">Compras Online</option>
+                        <option value="Outros">Outros</option>
+                    </select>
+                    <div class="fixed-toggle full-width">
+                        <label>
+                            <i data-lucide="pin"></i>
+                            Conta Fixa?
+                        </label>
+                        <input type="checkbox" id="isFixed">
+                    </div>
+                    <div id="endDateWrap" class="full-width" style="display:none;">
+                        <input type="date" id="endDateInput">
+                    </div>
+                    <button id="btnAddBill" class="btn-add full-width">
+                        <i data-lucide="plus"></i>
+                        ADICIONAR
+                    </button>
+                </div>
+            </div>
+        </div>
+
+        <div class="column-right">
+            <div class="chart-container">
+                <canvas id="chart"></canvas>
+                <div id="chartLegend" class="chart-legend"></div>
+            </div>
+
+            <div class="list-header">
+                <h3 class="section-title">
+                    <i data-lucide="list"></i>
+                    Despesas do Mês
+                </h3>
+                <div class="list-stats">
+                    <span id="billCount">0 itens</span>
+                </div>
+            </div>
+
+            <div class="grid" id="list"></div>
+
+            <div id="emptyState" class="empty-state" style="display:none;">
+                <i data-lucide="inbox"></i>
+                <p>Nenhuma despesa neste mês</p>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- ===== EDIT MODAL ===== -->
+<div id="editModal" class="modal-overlay">
+    <div class="modal-box">
+        <h3><i data-lucide="edit-3"></i> Editar Despesa</h3>
+        <input type="hidden" id="editId">
+        <input type="hidden" id="editOriginalGroupId">
+        <input type="text" id="editName" placeholder="Descrição">
+        <input type="number" id="editValue" placeholder="Valor R$">
+        <input type="date" id="editDate">
+        <select id="editCategory" class="full-width" style="margin-bottom: 10px;">
+            <option value="Moradia">Moradia</option>
+            <option value="Alimentação">Alimentação</option>
+            <option value="Transporte">Transporte</option>
+            <option value="Lazer">Lazer</option>
+            <option value="Fatura">Fatura</option>
+            <option value="Boleto">Boleto</option>
+            <option value="Empréstimos">Empréstimos</option>
+            <option value="Compras Online">Compras Online</option>
+            <option value="Outros">Outros</option>
+        </select>
+        <div class="fixed-toggle full-width" style="margin-bottom: 10px;">
+            <label>
+                <i data-lucide="pin"></i>
+                Conta Fixa?
+            </label>
+            <input type="checkbox" id="editIsFixed">
+        </div>
+        <div id="editEndDateWrap" class="full-width" style="display:none; margin-bottom: 10px;">
+            <input type="date" id="editEndDateInput">
+        </div>
+        <button id="btnSaveEdit" class="btn-save">
+            <i data-lucide="save"></i>
+            SALVAR
+        </button>
+        <button id="btnCloseEdit" class="btn-cancel">VOLTAR</button>
+    </div>
+</div>
+
+<!-- ===== INCOME MODAL ===== -->
+<div id="incomeModal" class="modal-overlay">
+    <div class="modal-box">
+        <h3><i data-lucide="repeat"></i> Renda Fixa?</h3>
+        <p>Replicar para 12 meses?</p>
+        <div class="modal-actions">
+            <button id="confirmIncomeBtn" class="btn-confirm">SIM</button>
+            <button id="cancelIncomeBtn" class="btn-cancel">NÃO</button>
+        </div>
+    </div>
+</div>
+
+<!-- ===== CONFIRM MODAL ===== -->
+<div id="confirmModal" class="modal-overlay">
+    <div class="modal-box">
+        <h3><i data-lucide="alert-triangle"></i> Confirmação</h3>
+        <p id="confirmMessage"></p>
+        <div class="modal-actions">
+            <button id="confirmYes" class="btn-confirm">SIM</button>
+            <button id="confirmNo" class="btn-cancel">NÃO</button>
+        </div>
+    </div>
+</div>
+
+<script src="app.js"></script>
+</body>
+</html>
