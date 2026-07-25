@@ -37,47 +37,52 @@ const formatDate = (date) => {
 cron.schedule('0 8 * * *', async () => {
     console.log('[CRON] Iniciando rotina de verificação de contas...');
     try {
-        const hoje = new Date();
-        const dataAlvoObj = new Date(hoje);
-        dataAlvoObj.setDate(hoje.getDate() + 2);
+        const hojeObj = new Date();
+        const amanhaObj = new Date(hojeObj);
+        amanhaObj.setDate(hojeObj.getDate() + 1);
+        const depoisObj = new Date(hojeObj);
+        depoisObj.setDate(hojeObj.getDate() + 2);
         
-        const dataAlvo = formatDate(dataAlvoObj);
-        console.log(`Buscando contas para o dia: ${dataAlvo}`);
+        const datasAlvo = [
+            { data: formatDate(hojeObj), texto: 'vence HOJE' },
+            { data: formatDate(amanhaObj), texto: 'vence AMANHÃ' },
+            { data: formatDate(depoisObj), texto: 'vence em 2 dias' }
+        ];
 
-        const contasSnapshot = await db.collectionGroup('bills')
-            .where('paid', '==', false)
-            .where('date', '==', dataAlvo)
-            .get();
+        console.log(`Buscando contas para os dias: ${datasAlvo.map(d => d.data).join(', ')}`);
 
-        if (contasSnapshot.empty) {
-            console.log('Nenhuma conta pendente para essa data.');
-            return;
-        }
+        let totalEncontradas = 0;
 
-        console.log(`Encontradas ${contasSnapshot.size} contas pendentes.`);
+        for (const alvo of datasAlvo) {
+            const contasSnapshot = await db.collectionGroup('bills')
+                .where('paid', '==', false)
+                .where('date', '==', alvo.data)
+                .get();
 
-        for (const doc of contasSnapshot.docs) {
-            const conta = doc.data();
-            const { category, value, name } = conta;
-            
-            // doc.ref.parent.parent pega o documento do usuário
-            const userRef = doc.ref.parent.parent;
-            if (!userRef) continue;
-            const userId = userRef.id;
+            totalEncontradas += contasSnapshot.size;
 
-            const userDoc = await userRef.get();
-            if (!userDoc.exists) continue;
+            for (const doc of contasSnapshot.docs) {
+                const conta = doc.data();
+                const { category, value, name } = conta;
+                
+                // doc.ref.parent.parent pega o documento do usuário
+                const userRef = doc.ref.parent.parent;
+                if (!userRef) continue;
+                const userId = userRef.id;
 
-            const userData = userDoc.data();
-            if (userData.pushSubscription) {
-                const sub = typeof userData.pushSubscription === 'string' 
-                    ? JSON.parse(userData.pushSubscription) 
-                    : userData.pushSubscription;
+                const userDoc = await userRef.get();
+                if (!userDoc.exists) continue;
 
-                const payload = {
-                    title: 'Lembrete de Vencimento',
-                    body: `Sua conta de ${category || 'Serviço'} no valor de R$ ${value} para ${name || 'o destinatário'} vence em 2 dias.`
-                };
+                const userData = userDoc.data();
+                if (userData.pushSubscription) {
+                    const sub = typeof userData.pushSubscription === 'string' 
+                        ? JSON.parse(userData.pushSubscription) 
+                        : userData.pushSubscription;
+
+                    const payload = {
+                        title: alvo.texto === 'vence HOJE' ? '🚨 Vence HOJE!' : '📅 Lembrete de Vencimento',
+                        body: `Sua conta de ${category || 'Serviço'} (R$ ${value}) para ${name || 'o destinatário'} ${alvo.texto}!`
+                    };
 
                 const resultado = await enviarNotificacao(sub, payload);
 
