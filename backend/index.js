@@ -4,6 +4,7 @@ import cron from 'node-cron';
 import dotenv from 'dotenv';
 import { enviarNotificacao } from './pushService.js';
 import fs from 'fs';
+import http from 'http';
 
 dotenv.config();
 
@@ -94,3 +95,14 @@ cron.schedule('0 8 * * *', async () => {
 });
 
 console.log('Robô de Notificações Financeiras iniciado. Aguardando horários agendados...');
+
+// --- SERVIDOR WEB FALSO (DUMMY) PARA O RENDER ---
+// Como criamos um "Web Service" no plano gratuito do Render, ele exige que a aplicação abra uma porta web.
+// Caso contrário, ele derruba a aplicação achando que travou.
+const PORT = process.env.PORT || 3000;
+http.createServer((req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/plain' });
+    res.end('Robo de Notificacoes Financeiras esta ONLINE e operando!\n');
+}).listen(PORT, () => {
+    console.log(`Servidor web de suporte rodando na porta ${PORT} para manter o Render feliz.`);
+});
