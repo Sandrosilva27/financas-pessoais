@@ -1,4 +1,5 @@
-import admin from 'firebase-admin';
+import { initializeApp, cert } from 'firebase-admin/app';
+import { getFirestore, FieldValue } from 'firebase-admin/firestore';
 import cron from 'node-cron';
 import dotenv from 'dotenv';
 import { enviarNotificacao } from './pushService.js';
@@ -11,18 +12,18 @@ const serviceAccountPath = process.env.GOOGLE_APPLICATION_CREDENTIALS || './serv
 
 if (fs.existsSync(serviceAccountPath)) {
     const serviceAccount = JSON.parse(fs.readFileSync(serviceAccountPath, 'utf8'));
-    admin.initializeApp({
-        credential: admin.credential.cert(serviceAccount)
+    initializeApp({
+        credential: cert(serviceAccount)
     });
     console.log('Firebase Admin inicializado com sucesso.');
 } else {
     console.warn(`[AVISO] Arquivo ${serviceAccountPath} não encontrado.`);
     console.warn('O Firebase Admin não foi inicializado corretamente. Providencie a Service Account Key.');
     // Inicializa sem argumentos tentando ler default de ambiente
-    admin.initializeApp();
+    initializeApp();
 }
 
-const db = admin.firestore();
+const db = getFirestore();
 
 // Formata data para YYYY-MM-DD local
 const formatDate = (date) => {
@@ -82,7 +83,7 @@ cron.schedule('0 8 * * *', async () => {
                 if (!resultado.success && resultado.error === 'gone') {
                     console.log(`Removendo subscription inválida do usuário ${userId}`);
                     await userRef.update({
-                        pushSubscription: admin.firestore.FieldValue.delete()
+                        pushSubscription: FieldValue.delete()
                     });
                 }
             }
