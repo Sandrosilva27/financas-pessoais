@@ -29,7 +29,12 @@
         chart: null,
         unsubIncome: null,
         unsubBills: null,
+        unsubExtras: null,
         lastIncome: 0,
+        currentBills: [],
+        currentExtras: [],
+        accumulatedBalance: 0,
+        showExpenseForm: false,
         fixedBillsSyncPromise: null,
         currentMonth: getCurrentMonthKey()
     };
@@ -260,6 +265,26 @@
         return getUserRef().collection('bills');
     }
 
+    async function calculateAccumulatedBalance() {
+        if (!state.userId) return 0;
+        try {
+            const [billsSnap, extrasSnap, incomeSnap] = await Promise.all([
+                getBillsCollection().where('month', '<', state.currentMonth).get(),
+                getUserRef().collection('extras').where('month', '<', state.currentMonth).get(),
+                getUserRef().collection('income').where(firebase.firestore.FieldPath.documentId(), '<', state.currentMonth).get()
+            ]);
+
+            const billsSum = billsSnap.docs.reduce((sum, doc) => sum + (Number(doc.data().value) || 0), 0);
+            const extrasSum = extrasSnap.docs.reduce((sum, doc) => sum + (Number(doc.data().value) || 0), 0);
+            const incomeSum = incomeSnap.docs.reduce((sum, doc) => sum + (Number(doc.data().value) || 0), 0);
+
+            return incomeSum + extrasSum - billsSum;
+        } catch (err) {
+            console.error('Erro ao calcular saldo acumulado:', err);
+            return 0;
+        }
+    }
+
     // ==========================================
     //  NOTIFICATIONS
     // ==========================================
@@ -381,20 +406,52 @@
     function stopRealtime() {
         if (state.unsubIncome) { state.unsubIncome(); state.unsubIncome = null; }
         if (state.unsubBills) { state.unsubBills(); state.unsubBills = null; }
+        if (state.unsubExtras) { state.unsubExtras(); state.unsubExtras = null; }
     }
 
-    function startRealtime() {
+    async function startRealtime() {
         if (!state.userId) return;
 
         stopRealtime();
         state.lastIncome = 0;
+        state.currentBills = [];
+        state.currentExtras = [];
 
         const requestedMonth = state.currentMonth;
+
+        let incomeLoaded = false;
+        let billsLoaded = false;
+        let extrasLoaded = false;
+
+        const triggerRender = async () => {
+            if (incomeLoaded && billsLoaded && extrasLoaded) {
+                state.accumulatedBalance = await calculateAccumulatedBalance();
+                if (state.currentMonth !== requestedMonth) return;
+                renderUI(state.currentBills, state.lastIncome, state.currentExtras);
+            }
+        };
 
         state.unsubIncome = getUserRef().collection('income').doc(requestedMonth)
             .onSnapshot((doc) => {
                 if (state.currentMonth !== requestedMonth) return;
                 state.lastIncome = doc.exists ? (Number(doc.data().value) || 0) : 0;
+                incomeLoaded = true;
+                triggerRender();
+            });
+
+        state.unsubExtras = getUserRef().collection('extras')
+            .where('month', '==', requestedMonth)
+            .onSnapshot((snapshot) => {
+                if (state.currentMonth !== requestedMonth) return;
+                state.currentExtras = snapshot.docs.map(doc => ({
+                    id: doc.id,
+                    name: doc.data().name || 'Renda Extra',
+                    value: Number(doc.data().value) || 0,
+                    date: doc.data().date,
+                    month: doc.data().month
+                }));
+                extrasLoaded = true;
+                triggerRender();
             });
 
         state.unsubBills = getBillsCollection()
@@ -403,8 +460,9 @@
                 if (state.currentMonth !== requestedMonth) return;
                 await ensureFixedBillsMaterialized();
                 if (state.currentMonth !== requestedMonth) return;
-                const bills = snapshot.docs.map(normalizeBillDoc);
-                renderUI(bills, state.lastIncome);
+                state.currentBills = snapshot.docs.map(normalizeBillDoc);
+                billsLoaded = true;
+                triggerRender();
             });
     }
 
@@ -478,7 +536,7 @@
     //  RENDER UI
     // ==========================================
 
-    function renderUI(bills, income) {
+    function renderUI(bills, income, extras = []) {
         const list = $('list');
         const fragment = document.createDocumentFragment();
         let spent = 0;
@@ -536,26 +594,64 @@
             btn.onclick = () => removeBill(btn.dataset.id);
         });
 
+        // Extra Income Calculation
+        const totalExtras = extras.reduce((sum, e) => sum + e.value, 0);
+        const totalEarnings = income + totalExtras;
+        const accumulated = state.accumulatedBalance;
+        const balance = totalEarnings - spent;
+
         // Balance
-        const balance = income - spent;
         const balanceEl = $('balance');
         balanceEl.textContent = formatCurrency(balance);
         balanceEl.classList.toggle('negative', balance < 0);
 
         // Summary
-        $('incomeDisplay').textContent = formatCurrency(income);
+        $('incomeDisplay').textContent = formatCurrency(totalEarnings);
+        $('incomeDisplay').parentElement.title = `Renda Regular: ${formatCurrency(income)} | Extra: ${formatCurrency(totalExtras)}`;
         $('expenseDisplay').textContent = formatCurrency(spent);
+        $('accumulatedDisplay').textContent = formatCurrency(accumulated);
+
+        // Regular Income Form/Display State
+        if (income > 0) {
+            $('incomeDisplayContainer').style.display = 'flex';
+            $('incomeFormContainer').style.display = 'none';
+            $('btnEditIncome').querySelector('span').textContent = `Renda Regular: ${formatCurrency(income)}`;
+            $('incomeInput').value = income;
+        } else {
+            $('incomeDisplayContainer').style.display = 'none';
+            $('incomeFormContainer').style.display = 'flex';
+            $('incomeInput').value = '';
+        }
+
+        // Extras List
+        const extrasList = $('extrasList');
+        extrasList.innerHTML = '';
+        if (extras.length > 0) {
+            extras.forEach((extra) => {
+                const div = document.createElement('div');
+                div.className = 'extra-item';
+                div.innerHTML = `
+                    <div class="extra-info">
+                        <span class="extra-name">${escapeHtml(extra.name)}</span>
+                        <span class="extra-value">+ ${formatCurrency(extra.value)}</span>
+                    </div>
+                    <button class="btn-delete-extra" data-id="${escapeHtml(extra.id)}" title="Excluir Entrada">
+                        <i data-lucide="trash-2"></i>
+                    </button>
+                `;
+                extrasList.appendChild(div);
+            });
+
+            extrasList.querySelectorAll('.btn-delete-extra').forEach((btn) => {
+                btn.onclick = () => removeExtra(btn.dataset.id);
+            });
+        }
 
         // Bill count
         $('billCount').textContent = `${sorted.length} ${sorted.length === 1 ? 'item' : 'itens'}`;
 
         // Empty state
         $('emptyState').style.display = sorted.length === 0 ? 'block' : 'none';
-
-        // Income input
-        if (income > 0) {
-            $('incomeInput').value = income;
-        }
 
         // Chart
         updateChart(categories);
@@ -664,6 +760,7 @@
                 showToast('Despesa adicionada!', 'success');
             }
             clearBillForm();
+            toggleExpenseForm(false);
         } catch (err) {
             console.error('Erro ao adicionar:', err);
             showToast('Erro ao adicionar despesa.', 'error');
@@ -744,6 +841,89 @@
         } catch (err) {
             console.error('Erro ao definir renda:', err);
             showToast('Erro ao definir renda.', 'error');
+        } finally {
+            hideLoading();
+        }
+    }
+
+    // ==========================================
+    //  EXTRA INCOME AND TOGGLES
+    // ==========================================
+
+    function toggleExpenseForm(forceShow) {
+        const show = forceShow !== undefined ? forceShow : !state.showExpenseForm;
+        state.showExpenseForm = show;
+        const formSection = $('expenseFormSection');
+        const btn = $('btnToggleExpenseForm');
+        if (show) {
+            formSection.style.display = 'block';
+            btn.innerHTML = '<i data-lucide="minus-circle"></i> Recolher Formulário';
+            btn.style.background = 'var(--card-border)';
+            btn.style.color = 'var(--text-dim)';
+            btn.style.borderColor = 'var(--card-border)';
+        } else {
+            formSection.style.display = 'none';
+            btn.innerHTML = '<i data-lucide="plus-circle"></i> Adicionar Saída';
+            btn.style.background = '';
+            btn.style.color = '';
+            btn.style.borderColor = '';
+        }
+        lucide.createIcons({ root: btn });
+    }
+
+    function openExtraModal() {
+        $('extraNameInput').value = '';
+        $('extraValueInput').value = '';
+        
+        // Define data padrão de hoje (fuso local YYYY-MM-DD)
+        const now = new Date();
+        const y = now.getFullYear();
+        const m = String(now.getMonth() + 1).padStart(2, '0');
+        const d = String(now.getDate()).padStart(2, '0');
+        $('extraDateInput').value = `${y}-${m}-${d}`;
+        
+        showModal('extraIncomeModal');
+    }
+
+    async function addExtraIncome() {
+        const name = $('extraNameInput').value.trim();
+        const value = Number($('extraValueInput').value);
+        const date = $('extraDateInput').value;
+
+        if (!value || !date) {
+            showToast('Preencha o valor e a data.', 'warning');
+            return;
+        }
+
+        showLoading();
+        try {
+            await getUserRef().collection('extras').add({
+                name: name || 'Renda Extra',
+                value: value,
+                date: date,
+                month: getMonthKeyFromDate(date)
+            });
+            hideModal('extraIncomeModal');
+            showToast('Entrada adicionada com sucesso!', 'success');
+        } catch (err) {
+            console.error('Erro ao adicionar renda extra:', err);
+            showToast('Erro ao cadastrar renda extra.', 'error');
+        } finally {
+            hideLoading();
+        }
+    }
+
+    async function removeExtra(id) {
+        const confirmed = await showConfirm('Deseja excluir esta renda extra?');
+        if (!confirmed) return;
+
+        showLoading();
+        try {
+            await getUserRef().collection('extras').doc(id).delete();
+            showToast('Entrada excluída.', 'success');
+        } catch (err) {
+            console.error('Erro ao excluir renda extra:', err);
+            showToast('Erro ao excluir entrada.', 'error');
         } finally {
             hideLoading();
         }
@@ -908,6 +1088,20 @@
         $('btnSetIncome').addEventListener('click', showIncomeConfirm);
         $('confirmIncomeBtn').addEventListener('click', () => processIncome(true));
         $('cancelIncomeBtn').addEventListener('click', () => processIncome(false));
+
+        // Edit income action
+        $('btnEditIncome').addEventListener('click', () => {
+            $('incomeDisplayContainer').style.display = 'none';
+            $('incomeFormContainer').style.display = 'flex';
+        });
+
+        // Extra Income Modals/Actions
+        $('btnShowAddExtra').addEventListener('click', openExtraModal);
+        $('btnSaveExtra').addEventListener('click', addExtraIncome);
+        $('btnCloseExtra').addEventListener('click', () => hideModal('extraIncomeModal'));
+
+        // Toggle expense form
+        $('btnToggleExpenseForm').addEventListener('click', () => toggleExpenseForm());
 
         // Add bill
         $('btnAddBill').addEventListener('click', addBill);

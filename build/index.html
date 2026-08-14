@@ -11,7 +11,7 @@
     <link rel="apple-touch-icon" href="logo.png">
     <link rel="manifest" href="manifest.json">
 
-    <link rel="stylesheet" href="styles.css">
+    <link rel="stylesheet" href="styles.css?v=1.3">
     
     <!-- Lucide Icons -->
     <script src="https://unpkg.com/lucide@latest"></script>
@@ -61,7 +61,7 @@
     <div class="header">
         <h2 id="appTitle">
             <i data-lucide="wallet"></i>
-            <span id="titleText">Sandro</span>
+            <span id="titleText">SEU NOME</span>
         </h2>
         <div class="header-actions">
             <label class="switch" title="Modo Desktop">
@@ -78,7 +78,7 @@
     <input type="month" id="monthPicker" class="month-selector">
 
     <div class="balance-card">
-        <div class="balance-label">SALDO DISPONÍVEL</div>
+        <div class="balance-label">SALDO DO MÊS</div>
         <div class="balance-value" id="balance">R$ 0,00</div>
         <div class="balance-summary">
             <div class="summary-item income">
@@ -89,26 +89,58 @@
                 <i data-lucide="trending-down"></i>
                 <span>Gastos: <strong id="expenseDisplay">R$ 0,00</strong></span>
             </div>
+            <div class="summary-item accumulated" title="Saldo acumulado de meses anteriores">
+                <i data-lucide="landmark"></i>
+                <span>Acumulado: <strong id="accumulatedDisplay">R$ 0,00</strong></span>
+            </div>
         </div>
     </div>
 
     <div class="pc-grid-master">
         <div class="column-left">
             <div class="income-section">
-                <h3 class="section-title">
+                <h3 class="section-title" id="incomeTitle">
                     <i data-lucide="banknote"></i>
-                    Renda Mensal
+                    Entradas e Saídas
                 </h3>
-                <div class="income-grid">
+                
+                <!-- Display Mode: Regular income is set -->
+                <div id="incomeDisplayContainer" style="display:none; gap:10px; margin-bottom:10px; width: 100%;">
+                    <button id="btnEditIncome" class="btn-edit-income" title="Clique para alterar a renda regular">
+                        <i data-lucide="edit-3"></i>
+                        <span>Renda: R$ 0,00</span>
+                    </button>
+                </div>
+
+                <!-- Form Mode: Set/Edit regular income -->
+                <div class="income-grid" id="incomeFormContainer">
                     <input type="number" id="incomeInput" placeholder="Sua Renda (R$)">
                     <button id="btnSetIncome" class="btn-income">
                         <i data-lucide="check"></i>
                         DEFINIR
                     </button>
                 </div>
+
+                <!-- Button to add Extra Income and Toggle Expense Form -->
+                <div class="income-actions-container" style="display: flex; flex-direction: column; gap: 10px; margin-top: 10px; width: 100%;">
+                    <!-- Button to add Extra Income -->
+                    <button id="btnShowAddExtra" class="btn-add-extra full-width" style="margin-top:0;">
+                        <i data-lucide="plus-circle"></i>
+                        Adicionar Renda Extra
+                    </button>
+
+                    <!-- Toggle button to show/hide expense form -->
+                    <button id="btnToggleExpenseForm" class="btn-toggle-expense full-width" style="margin-top:0;">
+                        <i data-lucide="plus-circle"></i>
+                        Adicionar Saída
+                    </button>
+                </div>
+
+                <!-- List of Extra Incomes for this month -->
+                <div id="extrasList" class="extras-list" style="margin-top: 10px;"></div>
             </div>
 
-            <div class="form-section">
+            <div class="form-section" id="expenseFormSection" style="display: none; margin-top: 0;">
                 <h3 class="section-title">
                     <i data-lucide="plus-circle"></i>
                     Nova Despesa
@@ -231,6 +263,21 @@
             <button id="confirmYes" class="btn-confirm">SIM</button>
             <button id="confirmNo" class="btn-cancel">NÃO</button>
         </div>
+    </div>
+</div>
+
+<!-- ===== EXTRA INCOME MODAL ===== -->
+<div id="extraIncomeModal" class="modal-overlay">
+    <div class="modal-box">
+        <h3><i data-lucide="trending-up"></i> Adicionar Renda Extra</h3>
+        <input type="text" id="extraNameInput" placeholder="Descrição (ex: Venda, Bônus, Freelance)">
+        <input type="number" id="extraValueInput" placeholder="Valor R$">
+        <input type="date" id="extraDateInput">
+        <button id="btnSaveExtra" class="btn-save" style="margin-bottom: 10px;">
+            <i data-lucide="check"></i>
+            ADICIONAR
+        </button>
+        <button id="btnCloseExtra" class="btn-cancel">VOLTAR</button>
     </div>
 </div>
 

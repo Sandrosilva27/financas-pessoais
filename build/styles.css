@@ -931,7 +931,13 @@ select {
 /* --- Responsive --- */
 @media (max-width: 480px) {
     .balance-value { font-size: 2rem; }
-    .balance-summary { gap: 15px; }
+    .balance-summary {
+        flex-direction: column;
+        align-items: flex-start;
+        width: fit-content;
+        margin: 18px auto 0;
+        gap: 10px;
+    }
     .header h2 { font-size: 1.1rem; }
     .form-grid { grid-template-columns: 1fr; }
     .form-grid .full-width { grid-column: span 1; }
@@ -940,4 +946,142 @@ select {
         left: 20px;
         right: 20px;
     }
+}
+
+/* --- New Styles for Renda Extra, Acumulado, and Forms Toggle --- */
+
+/* Acumulado Icon Color */
+.summary-item.accumulated svg {
+    color: var(--purple);
+}
+
+/* Edit income button (display mode) */
+.btn-edit-income {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    width: 100%;
+    min-height: 45px;
+    background: rgba(6, 182, 212, 0.1);
+    border: 1px dashed var(--accent);
+    color: var(--accent);
+    border-radius: var(--radius-md);
+    font-weight: 700;
+    font-size: 0.95rem;
+    cursor: pointer;
+    transition: background var(--transition), transform var(--transition);
+}
+.btn-edit-income:hover {
+    background: rgba(6, 182, 212, 0.2);
+    transform: translateY(-1px);
+}
+.btn-edit-income svg {
+    width: 16px;
+    height: 16px;
+}
+
+/* Add extra income button */
+.btn-add-extra {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    width: 100%;
+    min-height: 45px;
+    background: rgba(16, 185, 129, 0.15);
+    border: 1px solid var(--success);
+    color: var(--success);
+    border-radius: var(--radius-md);
+    font-weight: 700;
+    font-size: 0.9rem;
+    cursor: pointer;
+    transition: background var(--transition), transform var(--transition), color var(--transition);
+}
+.btn-add-extra:hover {
+    background: var(--success);
+    color: white;
+    transform: translateY(-1px);
+}
+.btn-add-extra svg {
+    width: 18px;
+    height: 18px;
+}
+
+/* Toggle expense form button */
+.btn-toggle-expense {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    width: 100%;
+    min-height: 45px;
+    background: rgba(239, 68, 68, 0.15);
+    border: 1px solid var(--danger);
+    color: var(--danger);
+    border-radius: var(--radius-md);
+    font-weight: 700;
+    font-size: 0.9rem;
+    cursor: pointer;
+    transition: background var(--transition), transform var(--transition), color var(--transition);
+}
+.btn-toggle-expense:hover {
+    background: var(--danger);
+    color: white;
+    transform: translateY(-1px);
+}
+.btn-toggle-expense svg {
+    width: 18px;
+    height: 18px;
+}
+
+/* Compact extras list */
+.extras-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+.extra-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    background: rgba(16, 185, 129, 0.08);
+    border: 1px solid rgba(16, 185, 129, 0.2);
+    border-radius: var(--radius-md);
+    padding: 10px 14px;
+    font-size: 0.85rem;
+    animation: cardIn 0.3s ease;
+}
+.extra-info {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+.extra-name {
+    font-weight: 600;
+    color: var(--text-main);
+}
+.extra-value {
+    font-weight: 700;
+    color: var(--success);
+}
+.btn-delete-extra {
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 6px;
+    border-radius: 50%;
+    transition: background var(--transition), color var(--transition);
+}
+.btn-delete-extra:hover {
+    background: rgba(239, 68, 68, 0.2);
+    color: var(--danger);
+}
+.btn-delete-extra svg {
+    width: 14px;
+    height: 14px;
 }
