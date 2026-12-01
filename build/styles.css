@@ -2,11 +2,9 @@
    Controle Financeiro - Stylesheet
    ======================================== */
 
-/* --- Google Fonts --- */
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
-
-/* --- CSS Custom Properties --- */
+/* --- Color Scheme (garante calendários/selects nativos em modo escuro) --- */
 :root {
+    color-scheme: dark;
     --bg-dark: #0b1220;
     --bg-surface: #111827;
     --card-bg: #1e293b;
@@ -344,29 +342,87 @@ input:checked + .slider::before { transform: translateX(22px); }
     height: 16px;
 }
 
-/* --- Month Selector --- */
-.month-selector {
+/* --- Month Navigator --- */
+.month-nav {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
     border: 2px solid #075985;
     border-radius: var(--radius-md);
-    padding: 12px;
-    text-align: center;
-    color: var(--accent);
-    font-weight: 600;
+    padding: 6px 8px;
     margin: 0 0 25px 0;
-    background: transparent;
-    cursor: pointer;
-    width: 100%;
-    font-family: inherit;
-    font-size: 0.95rem;
-    display: block;
-    appearance: none;
-    -webkit-appearance: none;
+    background: rgba(15, 23, 42, 0.55);
     transition: border-color var(--transition);
 }
 
-.month-selector:focus {
-    outline: none;
+.month-nav:focus-within {
     border-color: var(--accent);
+}
+
+.month-nav-btn {
+    background: rgba(6, 182, 212, 0.12);
+    border: 1px solid rgba(6, 182, 212, 0.25);
+    color: var(--accent);
+    width: 38px;
+    height: 38px;
+    border-radius: var(--radius-sm);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background var(--transition), transform var(--transition);
+}
+
+.month-nav-btn:hover {
+    background: rgba(6, 182, 212, 0.25);
+}
+
+.month-nav-btn:active {
+    transform: scale(0.95);
+}
+
+.month-nav-btn svg {
+    width: 20px;
+    height: 20px;
+}
+
+.month-select-group {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    flex: 1;
+}
+
+.month-select,
+.year-select {
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    color: var(--accent);
+    font-family: inherit;
+    font-size: 0.98rem;
+    font-weight: 700;
+    padding: 6px 10px;
+    cursor: pointer;
+    transition: background var(--transition), border-color var(--transition);
+}
+
+.month-select:hover,
+.year-select:hover,
+.month-select:focus,
+.year-select:focus {
+    outline: none;
+    background: rgba(30, 41, 59, 0.85);
+    border-color: rgba(6, 182, 212, 0.4);
+}
+
+.month-select option,
+.year-select option {
+    background: var(--bg-surface);
+    color: var(--text-main);
 }
 
 /* --- Balance Card --- */
@@ -1084,4 +1140,215 @@ select {
 .btn-delete-extra svg {
     width: 14px;
     height: 14px;
+}
+
+/* --- Privacy / LGPD UI --- */
+.btn-privacy {
+    background: rgba(6, 182, 212, 0.12);
+    border: 1px solid rgba(6, 182, 212, 0.35);
+    color: var(--accent);
+    border-radius: var(--radius-sm);
+    padding: 8px 10px;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background var(--transition), transform var(--transition);
+}
+.btn-privacy:hover {
+    background: rgba(6, 182, 212, 0.25);
+    transform: translateY(-1px);
+}
+.btn-privacy svg {
+    width: 16px;
+    height: 16px;
+}
+
+.btn-privacy-link {
+    margin-top: 14px;
+    background: transparent;
+    border: none;
+    color: var(--text-dim);
+    font-size: 0.82rem;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    transition: color var(--transition);
+}
+.btn-privacy-link:hover {
+    color: var(--accent);
+}
+.btn-privacy-link svg {
+    width: 14px;
+    height: 14px;
+}
+
+.privacy-modal-box {
+    max-width: 440px;
+    text-align: left;
+}
+.privacy-summary {
+    background: rgba(15, 23, 42, 0.6);
+    border: 1px solid var(--card-border);
+    border-radius: var(--radius-md);
+    padding: 12px 14px;
+    margin-bottom: 14px;
+}
+.privacy-summary p {
+    font-size: 0.82rem;
+    color: var(--text-dim);
+    margin-bottom: 8px;
+    line-height: 1.45;
+}
+.privacy-summary p:last-child {
+    margin-bottom: 0;
+}
+.privacy-summary strong {
+    color: var(--text-main);
+}
+
+.privacy-controls {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+.btn-privacy-action,
+.btn-privacy-danger {
+    width: 100%;
+    padding: 11px 14px;
+    border-radius: var(--radius-sm);
+    font-size: 0.85rem;
+    font-weight: 600;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    transition: background var(--transition), color var(--transition);
+}
+.btn-privacy-action {
+    background: rgba(6, 182, 212, 0.14);
+    border: 1px solid rgba(6, 182, 212, 0.4);
+    color: var(--text-main);
+}
+.btn-privacy-action:hover {
+    background: var(--accent);
+    color: white;
+}
+.btn-privacy-danger {
+    background: rgba(239, 68, 68, 0.14);
+    border: 1px solid rgba(239, 68, 68, 0.45);
+    color: #fca5a5;
+}
+.btn-privacy-danger:hover {
+    background: var(--danger);
+    color: white;
+}
+.btn-privacy-action svg,
+.btn-privacy-danger svg {
+    width: 16px;
+    height: 16px;
+}
+
+/* --- Login Links --- */
+.login-links {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+    margin-top: 12px;
+}
+.login-links .btn-privacy-link {
+    margin-top: 0;
+}
+
+/* --- Privacy Visual Mode (Hide Monetary Values) --- */
+body.hide-values #balance,
+body.hide-values #incomeDisplay,
+body.hide-values #expenseDisplay,
+body.hide-values #accumulatedDisplay,
+body.hide-values #btnEditIncome span,
+body.hide-values .card-value,
+body.hide-values .extra-value,
+body.hide-values .chart-legend {
+    filter: blur(8px);
+    user-select: none;
+    pointer-events: none;
+    transition: filter 0.2s ease;
+}
+
+.btn-privacy.active {
+    background: var(--accent);
+    color: white;
+    border-color: var(--accent);
+}
+
+/* --- Extra Income Item Actions --- */
+.extra-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+.btn-edit-extra {
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 6px;
+    border-radius: 50%;
+    transition: background var(--transition), color var(--transition);
+}
+.btn-edit-extra:hover {
+    background: rgba(6, 182, 212, 0.2);
+    color: var(--accent);
+}
+.btn-edit-extra svg {
+    width: 14px;
+    height: 14px;
+}
+
+/* ==========================================
+   Tela de Carregamento (Screen Loading Frames)
+   ========================================== */
+#view-loading {
+    position: fixed;
+    inset: 0;
+    z-index: 100000;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: radial-gradient(ellipse at center, #313E51 0%, #303C4A 45%, #2E3C49 75%, #2D3D4A 100%);
+    transition: opacity 0.5s ease, visibility 0.5s ease;
+}
+
+#view-loading.view-loading-hidden {
+    opacity: 0 !important;
+    visibility: hidden !important;
+    pointer-events: none !important;
+    display: none !important;
+}
+
+.loading-frame-wrapper {
+    width: 88%;
+    max-width: 480px;
+    aspect-ratio: 16 / 9;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    -webkit-mask-image: radial-gradient(ellipse 68% 68% at 50% 50%, #000 50%, transparent 90%);
+    mask-image: radial-gradient(ellipse 68% 68% at 50% 50%, #000 50%, transparent 90%);
+    transform: translateZ(0);
+    -webkit-transform: translateZ(0);
+}
+
+.loading-frame-img {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
 }

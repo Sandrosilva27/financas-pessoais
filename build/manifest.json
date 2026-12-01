@@ -1,11 +1,21 @@
 {
+  "id": "/",
   "name": "Controle Financeiro",
   "short_name": "Finanças",
   "description": "Gerencie suas finanças pessoais com facilidade e modernidade.",
-  "start_url": "index.html",
+  "start_url": "/index.html",
+  "scope": "/",
   "display": "standalone",
   "background_color": "#0b1220",
   "theme_color": "#0b1220",
+  "shortcuts": [
+    {
+      "name": "Abrir Painel",
+      "short_name": "Painel",
+      "url": "/index.html",
+      "icons": [{ "src": "logo.png", "sizes": "192x192" }]
+    }
+  ],
   "icons": [
     {
       "src": "logo.png",

@@ -1,0 +1,95 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isOwner(userId) {
+      return request.auth != null && request.auth.uid == userId;
+    }
+
+    function isValidString(val, maxLen) {
+      return val is string && val.size() <= maxLen;
+    }
+
+    function isValidDate(val) {
+      return val is string && val.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isValidMonth(val) {
+      return val is string && val.matches('^\\d{4}-\\d{2}$');
+    }
+
+    function isPositiveNumber(val) {
+      return (val is int || val is float) && val > 0 && val <= 1000000000;
+    }
+
+    // Documento principal do usuário (armazena apenas pushSubscription / preferências de consentimento)
+    match /users/{userId} {
+      allow read: if isOwner(userId);
+      allow create, update: if isOwner(userId)
+        && request.resource.data.keys().hasOnly(['pushSubscription', 'lgpdConsentAt', 'pushEnabled'])
+        && (!('pushSubscription' in request.resource.data) || isValidString(request.resource.data.pushSubscription, 4096))
+        && (!('pushEnabled' in request.resource.data) || request.resource.data.pushEnabled is bool)
+        && (!('lgpdConsentAt' in request.resource.data) || isValidString(request.resource.data.lgpdConsentAt, 64));
+      allow delete: if isOwner(userId);
+
+      // Despesas (bills)
+      match /bills/{billId} {
+        allow read: if isOwner(userId);
+        allow create, update: if isOwner(userId)
+          && request.resource.data.keys().hasOnly([
+            'name', 'value', 'category', 'paid', 'isFixed',
+            'originalGroupId', 'month', 'date', 'endDate'
+          ])
+          && isValidString(request.resource.data.name, 120)
+          && request.resource.data.name.size() > 0
+          && isPositiveNumber(request.resource.data.value)
+          && isValidString(request.resource.data.category, 60)
+          && request.resource.data.paid is bool
+          && request.resource.data.isFixed is bool
+          && isValidMonth(request.resource.data.month)
+          && isValidDate(request.resource.data.date)
+          && (request.resource.data.endDate == null || isValidDate(request.resource.data.endDate))
+          && (request.resource.data.originalGroupId == null || isValidString(request.resource.data.originalGroupId, 128));
+        allow delete: if isOwner(userId);
+      }
+
+      // Renda regular mensal (income/{YYYY-MM})
+      match /income/{monthId} {
+        allow read: if isOwner(userId);
+        allow create, update: if isOwner(userId)
+          && isValidMonth(monthId)
+          && request.resource.data.keys().hasOnly(['value'])
+          && isPositiveNumber(request.resource.data.value);
+        allow delete: if isOwner(userId);
+      }
+
+      // Rendas extras (extras)
+      match /extras/{extraId} {
+        allow read: if isOwner(userId);
+        allow create, update: if isOwner(userId)
+          && request.resource.data.keys().hasOnly(['name', 'value', 'date', 'month'])
+          && isValidString(request.resource.data.name, 120)
+          && isPositiveNumber(request.resource.data.value)
+          && isValidDate(request.resource.data.date)
+          && isValidMonth(request.resource.data.month);
+        allow delete: if isOwner(userId);
+      }
+
+      // Configurações / Perfil (settings/profile)
+      match /settings/{settingId} {
+        allow read: if isOwner(userId);
+        allow create, update: if isOwner(userId)
+          && settingId == 'profile'
+          && request.resource.data.keys().hasOnly(['appTitle'])
+          && isValidString(request.resource.data.appTitle, 60);
+        allow delete: if isOwner(userId);
+      }
+    }
+
+    // Bloqueio padrão (deny-by-default) para qualquer outra coleção
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

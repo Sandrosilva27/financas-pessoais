@@ -4,6 +4,7 @@ import { enviarNotificacao } from './pushService.js';
 import dotenv from 'dotenv';
 import fs from 'fs';
 import http from 'http';
+import crypto from 'crypto';
 
 dotenv.config();
 
@@ -99,17 +100,29 @@ const verificarContas = async () => {
                 continue;
             }
 
-            // Garante que a subscription é um objeto
-            const sub = typeof userData.pushSubscription === 'string'
-                ? JSON.parse(userData.pushSubscription)
-                : userData.pushSubscription;
+            // Garante que a subscription é um objeto válido
+            let sub;
+            try {
+                sub = typeof userData.pushSubscription === 'string'
+                    ? JSON.parse(userData.pushSubscription)
+                    : userData.pushSubscription;
+            } catch {
+                console.warn(`  ↳ [AVISO] pushSubscription inválida para usuário ${userId.slice(0, 6)}... — pulando.`);
+                continue;
+            }
+
+            if (!sub || typeof sub !== 'object' || !sub.endpoint) {
+                console.warn(`  ↳ [AVISO] pushSubscription incompleta para usuário ${userId.slice(0, 6)}... — pulando.`);
+                continue;
+            }
 
             const payload = {
                 title: alvo.texto === 'vence HOJE' ? '🚨 Vence HOJE!' : '📅 Lembrete de Vencimento',
                 body: `${descricaoConta} ${alvo.texto}!`
             };
 
-            console.log(`  ↳ Enviando para usuário ${userId}: "${payload.body}"`);
+            // LGPD: não registrar valores, descrições ou categorias financeiras em logs
+            console.log(`  ↳ Enviando lembrete (${alvo.texto}) para usuário ${userId.slice(0, 6)}...`);
 
             const resultado = await enviarNotificacao(sub, payload);
 
@@ -117,7 +130,7 @@ const verificarContas = async () => {
                 totalNotificadas++;
                 console.log(`  ↳ ✓ Notificação enviada com sucesso!`);
             } else if (resultado.error === 'gone') {
-                console.log(`  ↳ Subscription expirada. Removendo do usuário ${userId}...`);
+                console.log(`  ↳ Subscription expirada. Removendo do usuário ${userId.slice(0, 6)}...`);
                 try {
                     await userRef.update({ pushSubscription: FieldValue.delete() });
                     console.log(`  ↳ ✓ Subscription removida.`);
@@ -125,7 +138,7 @@ const verificarContas = async () => {
                     console.error(`  ↳ [ERRO] Falha ao remover subscription:`, deleteError.message);
                 }
             } else {
-                console.error(`  ↳ ✗ Falha ao enviar notificação: ${resultado.error}`);
+                console.error(`  ↳ ✗ Falha ao enviar notificação (código: ${resultado.error}).`);
             }
         }
     }
@@ -145,58 +158,116 @@ const verificarContas = async () => {
 };
 
 // ── Servidor HTTP ────────────────────────────────────────────────────────────
-// O token secreto protege o endpoint para que só o cron-job.org autorizado
-// consiga disparar a verificação.
-const SECRET_TOKEN = process.env.CRON_SECRET;
+// O token secreto protege o endpoint para que só o cron autorizado
+// consiga disparar a verificação (fail-closed: sem CRON_SECRET, recusa acesso).
+const SECRET_TOKEN = (process.env.CRON_SECRET || '').trim();
 const PORT = process.env.PORT || 3000;
+const MIN_INTERVAL_MS = 60 * 1000; // Cooldown mínimo de 1 minuto entre execuções
+
+let verificacaoEmAndamento = false;
+let ultimaExecucaoMs = 0;
 
 if (!SECRET_TOKEN) {
-    console.warn('[AVISO] Variável CRON_SECRET não definida! O endpoint estará desprotegido.');
+    console.error('[SEGURANÇA] Variável CRON_SECRET não definida! O endpoint /verificar-contas ficará bloqueado (fail-closed).');
 }
+
+const tokensIguais = (recebido, esperado) => {
+    if (!recebido || !esperado) return false;
+    const hashRecebido = crypto.createHash('sha256').update(String(recebido)).digest();
+    const hashEsperado = crypto.createHash('sha256').update(String(esperado)).digest();
+    return crypto.timingSafeEqual(hashRecebido, hashEsperado);
+};
+
+const extrairToken = (req, url) => {
+    const authHeader = req.headers['authorization'];
+    if (typeof authHeader === 'string' && authHeader.startsWith('Bearer ')) {
+        return { token: authHeader.slice(7).trim(), viaQuery: false };
+    }
+    const cronHeader = req.headers['x-cron-secret'];
+    if (typeof cronHeader === 'string' && cronHeader.trim()) {
+        return { token: cronHeader.trim(), viaQuery: false };
+    }
+    const queryToken = url.searchParams.get('token');
+    if (queryToken) {
+        return { token: queryToken, viaQuery: true };
+    }
+    return { token: '', viaQuery: false };
+};
+
+const SECURITY_HEADERS = {
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': 'no-store'
+};
 
 http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://localhost:${PORT}`);
 
     // ── GET / → health check para o Render saber que está vivo
     if (url.pathname === '/' && req.method === 'GET') {
-        res.writeHead(200, { 'Content-Type': 'text/plain' });
+        res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('Robô de Notificações Financeiras está ONLINE!\n');
         return;
     }
 
-    // ── GET /verificar-contas → disparado pelo cron-job.org
-    if (url.pathname === '/verificar-contas' && req.method === 'GET') {
-        const tokenRecebido = url.searchParams.get('token');
+    // ── GET ou POST /verificar-contas → disparado pelo cron-job.org
+    if (url.pathname === '/verificar-contas' && (req.method === 'GET' || req.method === 'POST')) {
+        // Fail-closed: bloqueia se CRON_SECRET não estiver configurado
+        if (!SECRET_TOKEN) {
+            console.error('[SEGURANÇA] Requisição bloqueada: CRON_SECRET não configurado.');
+            res.writeHead(503, { ...SECURITY_HEADERS, 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Serviço indisponível' }));
+            return;
+        }
 
-        // Valida o token se CRON_SECRET estiver configurado
-        if (SECRET_TOKEN && tokenRecebido !== SECRET_TOKEN) {
-            console.warn(`[SEGURANÇA] Acesso negado. Token recebido: "${tokenRecebido}"`);
-            res.writeHead(401, { 'Content-Type': 'application/json' });
+        const { token: tokenRecebido, viaQuery } = extrairToken(req, url);
+
+        if (!tokensIguais(tokenRecebido, SECRET_TOKEN)) {
+            // Nunca registrar o valor do token recebido em logs
+            console.warn('[SEGURANÇA] Acesso negado em /verificar-contas (credencial inválida ou ausente).');
+            res.writeHead(401, { ...SECURITY_HEADERS, 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'Não autorizado' }));
             return;
         }
 
+        if (viaQuery) {
+            console.warn('[SEGURANÇA] Token enviado via query string. Prefira o header "Authorization: Bearer <CRON_SECRET>" ou "X-Cron-Secret".');
+        }
+
+        const agoraMs = Date.now();
+        if (verificacaoEmAndamento || (agoraMs - ultimaExecucaoMs) < MIN_INTERVAL_MS) {
+            res.writeHead(429, { ...SECURITY_HEADERS, 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Verificação já em andamento ou executada recentemente.' }));
+            return;
+        }
+
+        verificacaoEmAndamento = true;
+        ultimaExecucaoMs = agoraMs;
+
         // Responde imediatamente para o cron-job.org registrar 200 OK
         // e executa a verificação em seguida (sem bloquear a resposta HTTP)
-        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ status: 'ok', mensagem: 'Verificação de contas iniciada.' }));
 
         // Executa a rotina de verificação
-        verificarContas().catch(err => {
-            console.error('[VERIFICAR] Erro não tratado na rotina:', err);
-        });
+        verificarContas()
+            .catch(err => {
+                console.error('[VERIFICAR] Erro não tratado na rotina:', err.message);
+            })
+            .finally(() => {
+                verificacaoEmAndamento = false;
+            });
 
         return;
     }
 
     // ── Qualquer outra rota → 404
-    res.writeHead(404, { 'Content-Type': 'text/plain' });
+    res.writeHead(404, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Not found\n');
 
 }).listen(PORT, () => {
     console.log(`\n✓ Servidor rodando na porta ${PORT}`);
     console.log(`  Health check : GET /`);
-    console.log(`  Verificar contas: GET /verificar-contas?token=<CRON_SECRET>`);
+    console.log(`  Verificar contas: POST/GET /verificar-contas (header Authorization: Bearer <CRON_SECRET>)`);
 });
 
 console.log('Robô de Notificações Financeiras iniciado e aguardando requisições...');

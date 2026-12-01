@@ -21,7 +21,20 @@
     
     const auth = firebase.auth();
     const db = firebase.firestore();
-    const messaging = firebase.messaging();
+
+    // Cache local (IndexedDB) para carregamento instantâneo ao recarregar ou trocar de mês
+    db.enablePersistence({ synchronizeTabs: true }).catch(() => {
+        // Ignora se múltiplas abas sem suporte ou navegação privada
+    });
+
+    let messaging = null;
+    try {
+        if (firebase.messaging && firebase.messaging.isSupported && firebase.messaging.isSupported()) {
+            messaging = firebase.messaging();
+        }
+    } catch {
+        messaging = null;
+    }
 
     // ---- Application State ----
     const state = {
@@ -34,10 +47,16 @@
         currentBills: [],
         currentExtras: [],
         accumulatedBalance: 0,
+        accumulatedCache: new Map(),
+        renderFrameId: null,
         showExpenseForm: false,
         fixedBillsSyncPromise: null,
         currentMonth: getCurrentMonthKey()
     };
+
+    function invalidateAccumulatedCache() {
+        state.accumulatedCache.clear();
+    }
 
     // ---- Category Configuration ----
     const CATEGORY_COLORS = {
@@ -177,10 +196,20 @@
     }
 
     function escapeHtml(value) {
-        const div = document.createElement('div');
-        div.textContent = String(value ?? '');
-        return div.innerHTML;
+        return String(value ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
     }
+
+    function isPositiveFinite(value) {
+        return typeof value === 'number' && Number.isFinite(value) && value > 0 && value <= 1000000000;
+    }
+
+    const MAX_FIXED_MONTHS = 120;
+    const MAX_TEXT_LENGTH = 120;
 
     function formatCurrency(value) {
         return 'R$ ' + value.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
@@ -324,34 +353,370 @@
                 });
             }
 
-            await getUserRef().set({ pushSubscription: JSON.stringify(subscription) }, { merge: true });
+            await getUserRef().set({
+                pushSubscription: JSON.stringify(subscription),
+                pushEnabled: true,
+                lgpdConsentAt: new Date().toISOString()
+            }, { merge: true });
+            showToast('Notificações Push ativadas!', 'success');
+            return true;
         } catch (err) {
             console.warn('Erro ao configurar notificações Push:', err.message);
+            showToast('Não foi possível ativar as notificações.', 'error');
+            return false;
         }
     }
 
-    messaging.onMessage((payload) => {
-        if (payload.notification) {
-            showToast(`${payload.notification.title}: ${payload.notification.body}`, 'info');
+    async function disableNotifications() {
+        try {
+            if ('serviceWorker' in navigator) {
+                const reg = await navigator.serviceWorker.getRegistration('/sw.js');
+                const sub = reg ? await reg.pushManager.getSubscription() : null;
+                if (sub) await sub.unsubscribe();
+            }
+            if (state.userId) {
+                await getUserRef().set({
+                    pushSubscription: firebase.firestore.FieldValue.delete(),
+                    pushEnabled: false
+                }, { merge: true });
+            }
+            showToast('Notificações Push desativadas e assinatura removida.', 'info');
+            return true;
+        } catch (err) {
+            console.warn('Erro ao desativar notificações Push:', err.message);
+            showToast('Erro ao desativar notificações.', 'error');
+            return false;
         }
-    });
+    }
+
+    async function isPushActiveForUser() {
+        if (!state.userId) return false;
+        try {
+            const doc = await getUserRef().get();
+            return Boolean(doc.exists && doc.data().pushSubscription);
+        } catch {
+            return false;
+        }
+    }
+
+    async function syncPushStatusUI() {
+        const label = $('pushStatusLabel');
+        if (!label) return;
+        const active = await isPushActiveForUser();
+        label.textContent = active ? 'Desativar Notificações Push (Revogar)' : 'Ativar Notificações Push (Consentir)';
+    }
+
+    async function togglePushConsent() {
+        if (!state.userId) return;
+        showLoading();
+        try {
+            const active = await isPushActiveForUser();
+            if (active) {
+                await disableNotifications();
+            } else {
+                if (!('Notification' in window) || !('serviceWorker' in navigator) || !('PushManager' in window)) {
+                    showToast('Seu navegador não suporta notificações Push.', 'warning');
+                    return;
+                }
+                await setupNotifications();
+            }
+            await syncPushStatusUI();
+        } finally {
+            hideLoading();
+        }
+    }
+
+    async function openPrivacyModal() {
+        const controls = $('privacyUserControls');
+        if (controls) {
+            controls.style.display = state.userId ? 'flex' : 'none';
+        }
+        if (state.userId) {
+            await syncPushStatusUI();
+        }
+        showModal('privacyModal');
+        lucide.createIcons({ root: $('privacyModal') });
+    }
+
+    async function exportUserData() {
+        if (!state.userId) return;
+        showLoading();
+        try {
+            const [userDoc, profileDoc, billsSnap, incomeSnap, extrasSnap] = await Promise.all([
+                getUserRef().get(),
+                getUserRef().collection('settings').doc('profile').get(),
+                getBillsCollection().get(),
+                getUserRef().collection('income').get(),
+                getUserRef().collection('extras').get()
+            ]);
+
+            const exportPayload = {
+                exportedAt: new Date().toISOString(),
+                lgpdNotice: 'Portabilidade de dados pessoais (Lei 13.709/2018, Art. 18)',
+                account: {
+                    email: auth.currentUser ? auth.currentUser.email : null,
+                    appTitle: profileDoc.exists ? (profileDoc.data().appTitle || null) : null,
+                    pushEnabled: Boolean(userDoc.exists && userDoc.data().pushSubscription),
+                    lgpdConsentAt: userDoc.exists ? (userDoc.data().lgpdConsentAt || null) : null
+                },
+                income: incomeSnap.docs.map(d => ({ month: d.id, ...d.data() })),
+                extras: extrasSnap.docs.map(d => ({ id: d.id, ...d.data() })),
+                bills: billsSnap.docs.map(d => ({ id: d.id, ...d.data() }))
+            };
+
+            const blob = new Blob([JSON.stringify(exportPayload, null, 2)], { type: 'application/json;charset=utf-8' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            a.download = `meus-dados-financas-${new Date().toISOString().slice(0, 10)}.json`;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            URL.revokeObjectURL(url);
+            showToast('Dados exportados em JSON com sucesso!', 'success');
+        } catch (err) {
+            console.error('Erro ao exportar dados:', err);
+            showToast('Erro ao exportar seus dados.', 'error');
+        } finally {
+            hideLoading();
+        }
+    }
+
+    async function deleteCollectionInBatches(collectionRef) {
+        const snap = await collectionRef.get();
+        for (let i = 0; i < snap.docs.length; i += 400) {
+            const batch = db.batch();
+            snap.docs.slice(i, i + 400).forEach((doc) => batch.delete(doc.ref));
+            await batch.commit();
+        }
+    }
+
+    async function deleteAllUserData() {
+        if (!state.userId) return;
+        const firstConfirm = await showConfirm('Tem certeza que deseja apagar TODAS as suas rendas, despesas, configurações e assinatura de notificações? Esta ação é irreversível.');
+        if (!firstConfirm) return;
+        const secondConfirm = await showConfirm('Confirmação final (LGPD Art. 18): deseja realmente eliminar todos os seus dados armazenados agora?');
+        if (!secondConfirm) return;
+
+        showLoading();
+        try {
+            await disableNotifications();
+            await deleteCollectionInBatches(getBillsCollection());
+            await deleteCollectionInBatches(getUserRef().collection('income'));
+            await deleteCollectionInBatches(getUserRef().collection('extras'));
+            await deleteCollectionInBatches(getUserRef().collection('settings'));
+            await getUserRef().delete();
+            hideModal('privacyModal');
+            showToast('Todos os seus dados financeiros foram eliminados.', 'success');
+        } catch (err) {
+            console.error('Erro ao apagar dados:', err);
+            showToast('Erro ao apagar dados. Tente novamente.', 'error');
+        } finally {
+            hideLoading();
+        }
+    }
+
+    if (messaging) {
+        messaging.onMessage((payload) => {
+            if (payload.notification) {
+                showToast(`${payload.notification.title}: ${payload.notification.body}`, 'info');
+            }
+        });
+    }
+
+    // ==========================================
+    //  FRAME SCREEN LOADING (SPLASH ANIMATION)
+    // ==========================================
+
+    const FRAME_TOTAL = 150;
+    const FRAME_FPS = 28; // 150 frames @ 28 FPS ≈ 5,3s suaves e sem aceleração
+    const preloadedFrames = [];
+    let preloadedFramesCount = 0;
+    let framesPreloadStarted = false;
+
+    let animacaoLoadingConcluida = false;
+    let callbackAoConcluirAnimacao = null;
+    let loadingRunId = 0;
+    let hideLoadingTimer = null;
+    let isLoginTransitionPending = false;
+
+    function preloadLoadingFrames() {
+        if (framesPreloadStarted) return;
+        framesPreloadStarted = true;
+        for (let i = 1; i <= FRAME_TOTAL; i++) {
+            const img = new Image();
+            img.src = `frames/frame_${String(i).padStart(3, '0')}.jpg`;
+            img.onload = () => { preloadedFramesCount++; };
+            img.onerror = () => { preloadedFramesCount++; };
+            preloadedFrames.push(img);
+        }
+    }
+
+    function esconderLoadingScreen() {
+        const loadingSection = $('view-loading');
+        if (!loadingSection) return;
+        if (hideLoadingTimer) {
+            clearTimeout(hideLoadingTimer);
+            hideLoadingTimer = null;
+        }
+        loadingSection.style.opacity = '0';
+        loadingSection.style.visibility = 'hidden';
+        loadingSection.style.pointerEvents = 'none';
+        hideLoadingTimer = setTimeout(() => {
+            loadingSection.classList.add('view-loading-hidden');
+            loadingSection.style.setProperty('display', 'none', 'important');
+        }, 500);
+    }
+
+    function iniciarAnimacaoLoading() {
+        const loadingSection = $('view-loading');
+        const animImg = $('loading-animation');
+
+        if (!loadingSection || !animImg) {
+            animacaoLoadingConcluida = true;
+            if (callbackAoConcluirAnimacao) {
+                const cb = callbackAoConcluirAnimacao;
+                callbackAoConcluirAnimacao = null;
+                cb();
+            }
+            return;
+        }
+
+        if (hideLoadingTimer) {
+            clearTimeout(hideLoadingTimer);
+            hideLoadingTimer = null;
+        }
+
+        loadingRunId++;
+        const thisRun = loadingRunId;
+        animacaoLoadingConcluida = false;
+
+        // Garante visibilidade da tela de carregamento (tanto no boot quanto pós-login)
+        loadingSection.classList.remove('view-loading-hidden');
+        loadingSection.style.removeProperty('display');
+        loadingSection.style.display = 'flex';
+        loadingSection.style.visibility = 'visible';
+        loadingSection.style.pointerEvents = 'auto';
+        loadingSection.style.opacity = '1';
+
+        preloadLoadingFrames();
+
+        const interval = 1000 / FRAME_FPS;
+        let currentFrame = 1;
+        let lastTime = 0;
+        let finalizado = false;
+
+        const concluir = () => {
+            if (finalizado || thisRun !== loadingRunId) return;
+            finalizado = true;
+            animacaoLoadingConcluida = true;
+            if (callbackAoConcluirAnimacao) {
+                const cb = callbackAoConcluirAnimacao;
+                callbackAoConcluirAnimacao = null;
+                cb();
+            }
+        };
+
+        const animate = (timestamp) => {
+            if (finalizado || thisRun !== loadingRunId) return;
+            if (!lastTime) lastTime = timestamp;
+            const delta = timestamp - lastTime;
+
+            if (delta >= interval) {
+                lastTime = timestamp - (delta % interval);
+                currentFrame++;
+
+                if (currentFrame > FRAME_TOTAL) {
+                    if (preloadedFrames[FRAME_TOTAL - 1]) {
+                        animImg.src = preloadedFrames[FRAME_TOTAL - 1].src;
+                    }
+                    // Segura por 400ms no frame final antes do fade-out
+                    setTimeout(concluir, 400);
+                    return;
+                }
+
+                if (preloadedFrames[currentFrame - 1]) {
+                    animImg.src = preloadedFrames[currentFrame - 1].src;
+                }
+            }
+            requestAnimationFrame(animate);
+        };
+
+        const checkAndStart = () => {
+            if (finalizado || thisRun !== loadingRunId) return;
+            if (preloadedFramesCount >= 5 || (preloadedFrames[0] && preloadedFrames[0].complete)) {
+                if (preloadedFrames[0]) {
+                    animImg.src = preloadedFrames[0].src;
+                }
+                requestAnimationFrame(animate);
+            } else {
+                setTimeout(checkAndStart, 40);
+            }
+        };
+        checkAndStart();
+
+        // Fallback de segurança contra travamento de rede
+        setTimeout(concluir, 10000);
+    }
+
+    function executarAposLoading(fn) {
+        if (animacaoLoadingConcluida) {
+            fn();
+        } else {
+            callbackAoConcluirAnimacao = fn;
+        }
+    }
+
+    // Inicia imediatamente ao abrir o link/sistema
+    iniciarAnimacaoLoading();
 
     // ==========================================
     //  AUTH
     // ==========================================
 
+    function clearSensitiveUI() {
+        state.lastIncome = 0;
+        state.currentBills = [];
+        state.currentExtras = [];
+        state.accumulatedBalance = 0;
+        invalidateAccumulatedCache();
+
+        if ($('list')) $('list').innerHTML = '';
+        if ($('extrasList')) $('extrasList').innerHTML = '';
+        if ($('chartLegend')) $('chartLegend').innerHTML = '';
+        if (state.chart) {
+            state.chart.destroy();
+            state.chart = null;
+        }
+        if ($('balance')) $('balance').textContent = 'R$ 0,00';
+        if ($('incomeDisplay')) $('incomeDisplay').textContent = 'R$ 0,00';
+        if ($('expenseDisplay')) $('expenseDisplay').textContent = 'R$ 0,00';
+        if ($('accumulatedDisplay')) $('accumulatedDisplay').textContent = 'R$ 0,00';
+        if ($('titleText')) $('titleText').textContent = 'SEU NOME';
+        if ($('loginPass')) $('loginPass').value = '';
+    }
+
     function showLoginScreen() {
         stopRealtime();
-        $('login-screen').style.display = 'flex';
-        $('app').style.display = 'none';
+        clearSensitiveUI();
+        executarAposLoading(() => {
+            $('app').style.display = 'none';
+            $('login-screen').style.display = 'flex';
+            esconderLoadingScreen();
+        });
     }
 
     function showAppScreen() {
+        // Prepara e carrega dados do dashboard em paralelo enquanto a animação de frames roda
         $('login-screen').style.display = 'none';
         $('app').style.display = 'block';
         loadTitle();
         startRealtime();
-        setupNotifications();
+        syncPushStatusUI();
+
+        executarAposLoading(() => {
+            esconderLoadingScreen();
+        });
     }
 
     async function handleLogin() {
@@ -364,18 +729,48 @@
         }
 
         showLoading();
+        isLoginTransitionPending = true;
         try {
             await auth.signInWithEmailAndPassword(email, pass);
+            $('loginPass').value = '';
             showToast('Login realizado com sucesso!', 'success');
         } catch (err) {
+            isLoginTransitionPending = false;
+            // Mensagem unificada para evitar enumeração de contas cadastradas
             const messages = {
-                'auth/user-not-found': 'Usuário não encontrado. O acesso é restrito.',
-                'auth/wrong-password': 'Senha incorreta.',
+                'auth/user-not-found': 'E-mail ou senha incorretos.',
+                'auth/wrong-password': 'E-mail ou senha incorretos.',
+                'auth/invalid-credential': 'E-mail ou senha incorretos.',
                 'auth/invalid-email': 'E-mail inválido.',
-                'auth/too-many-requests': 'Muitas tentativas. Tente novamente mais tarde.',
-                'auth/invalid-credential': 'Credenciais inválidas.'
+                'auth/too-many-requests': 'Muitas tentativas. Tente novamente mais tarde.'
             };
             showToast(messages[err.code] || 'Erro ao fazer login.', 'error');
+        } finally {
+            hideLoading();
+        }
+    }
+
+    async function handleForgotPassword() {
+        const email = $('loginEmail').value.trim();
+        if (!email) {
+            showToast('Digite seu e-mail no campo acima para recuperar a senha.', 'warning');
+            $('loginEmail').focus();
+            return;
+        }
+
+        showLoading();
+        try {
+            await auth.sendPasswordResetEmail(email);
+            showToast('Se o e-mail estiver cadastrado, enviamos um link de redefinição.', 'success');
+        } catch (err) {
+            if (err.code === 'auth/invalid-email') {
+                showToast('Informe um e-mail válido.', 'warning');
+            } else if (err.code === 'auth/too-many-requests') {
+                showToast('Muitas tentativas. Tente novamente mais tarde.', 'error');
+            } else {
+                // Mensagem neutra para não revelar se o e-mail existe (anti-enumeração)
+                showToast('Se o e-mail estiver cadastrado, enviamos um link de redefinição.', 'success');
+            }
         } finally {
             hideLoading();
         }
@@ -392,9 +787,14 @@
 
         if (user) {
             state.userId = user.uid;
+            if (isLoginTransitionPending) {
+                isLoginTransitionPending = false;
+                iniciarAnimacaoLoading();
+            }
             showAppScreen();
         } else {
             state.userId = null;
+            isLoginTransitionPending = false;
             showLoginScreen();
         }
     });
@@ -404,9 +804,35 @@
     // ==========================================
 
     function stopRealtime() {
+        if (state.renderFrameId) {
+            cancelAnimationFrame(state.renderFrameId);
+            state.renderFrameId = null;
+        }
         if (state.unsubIncome) { state.unsubIncome(); state.unsubIncome = null; }
         if (state.unsubBills) { state.unsubBills(); state.unsubBills = null; }
         if (state.unsubExtras) { state.unsubExtras(); state.unsubExtras = null; }
+    }
+
+    async function loadAccumulatedForMonth(requestedMonth) {
+        if (state.accumulatedCache.has(requestedMonth)) {
+            state.accumulatedBalance = state.accumulatedCache.get(requestedMonth);
+            if ($('accumulatedDisplay')) {
+                $('accumulatedDisplay').textContent = formatCurrency(state.accumulatedBalance);
+            }
+            return;
+        }
+
+        if ($('accumulatedDisplay')) {
+            $('accumulatedDisplay').textContent = '...';
+        }
+
+        const value = await calculateAccumulatedBalance();
+        if (state.currentMonth !== requestedMonth) return;
+        state.accumulatedCache.set(requestedMonth, value);
+        state.accumulatedBalance = value;
+        if ($('accumulatedDisplay')) {
+            $('accumulatedDisplay').textContent = formatCurrency(value);
+        }
     }
 
     async function startRealtime() {
@@ -419,25 +845,28 @@
 
         const requestedMonth = state.currentMonth;
 
-        let incomeLoaded = false;
-        let billsLoaded = false;
-        let extrasLoaded = false;
+        // Materialização de contas fixas legadas em segundo plano (sem travar a tela inicial)
+        ensureFixedBillsMaterialized().catch(() => {});
 
-        const triggerRender = async () => {
-            if (incomeLoaded && billsLoaded && extrasLoaded) {
-                state.accumulatedBalance = await calculateAccumulatedBalance();
+        // Carrega saldo acumulado em paralelo usando cache por mês
+        loadAccumulatedForMonth(requestedMonth);
+
+        const scheduleRender = () => {
+            if (state.currentMonth !== requestedMonth) return;
+            if (state.renderFrameId) return;
+            state.renderFrameId = requestAnimationFrame(() => {
+                state.renderFrameId = null;
                 if (state.currentMonth !== requestedMonth) return;
                 renderUI(state.currentBills, state.lastIncome, state.currentExtras);
-            }
+            });
         };
 
         state.unsubIncome = getUserRef().collection('income').doc(requestedMonth)
             .onSnapshot((doc) => {
                 if (state.currentMonth !== requestedMonth) return;
                 state.lastIncome = doc.exists ? (Number(doc.data().value) || 0) : 0;
-                incomeLoaded = true;
-                triggerRender();
-            });
+                scheduleRender();
+            }, (err) => console.error('Erro listener income:', err));
 
         state.unsubExtras = getUserRef().collection('extras')
             .where('month', '==', requestedMonth)
@@ -450,20 +879,16 @@
                     date: doc.data().date,
                     month: doc.data().month
                 }));
-                extrasLoaded = true;
-                triggerRender();
-            });
+                scheduleRender();
+            }, (err) => console.error('Erro listener extras:', err));
 
         state.unsubBills = getBillsCollection()
             .where('month', '==', requestedMonth)
-            .onSnapshot(async (snapshot) => {
-                if (state.currentMonth !== requestedMonth) return;
-                await ensureFixedBillsMaterialized();
+            .onSnapshot((snapshot) => {
                 if (state.currentMonth !== requestedMonth) return;
                 state.currentBills = snapshot.docs.map(normalizeBillDoc);
-                billsLoaded = true;
-                triggerRender();
-            });
+                scheduleRender();
+            }, (err) => console.error('Erro listener bills:', err));
     }
 
     // ==========================================
@@ -568,7 +993,7 @@
                     <button class="btn-act ${bill.paid ? 'btn-reopen' : 'btn-pay'}" data-action="toggle" data-id="${escapeHtml(bill.id)}" data-paid="${bill.paid}">
                         ${bill.paid ? 'Reabrir' : 'Pagar'}
                     </button>
-                    <button class="btn-act btn-edit" data-action="edit" data-id="${escapeHtml(bill.id)}" data-name="${escapeHtml(bill.name)}" data-value="${bill.value}" data-date="${escapeHtml(bill.date)}" data-category="${escapeHtml(bill.category)}" data-isfixed="${bill.isFixed}" data-enddate="${bill.endDate || ''}" data-original="${bill.originalGroupId || ''}">
+                    <button class="btn-act btn-edit" data-action="edit" data-id="${escapeHtml(bill.id)}" data-name="${escapeHtml(bill.name)}" data-value="${bill.value}" data-date="${escapeHtml(bill.date)}" data-category="${escapeHtml(bill.category)}" data-isfixed="${bill.isFixed}" data-enddate="${escapeHtml(bill.endDate || '')}" data-original="${escapeHtml(bill.originalGroupId || '')}">
                         <i data-lucide="edit-3"></i>
                     </button>
                     <button class="btn-act btn-delete" data-action="remove" data-id="${escapeHtml(bill.id)}">
@@ -609,7 +1034,9 @@
         $('incomeDisplay').textContent = formatCurrency(totalEarnings);
         $('incomeDisplay').parentElement.title = `Renda Regular: ${formatCurrency(income)} | Extra: ${formatCurrency(totalExtras)}`;
         $('expenseDisplay').textContent = formatCurrency(spent);
-        $('accumulatedDisplay').textContent = formatCurrency(accumulated);
+        $('accumulatedDisplay').textContent = state.accumulatedCache.has(state.currentMonth)
+            ? formatCurrency(accumulated)
+            : '...';
 
         // Regular Income Form/Display State
         if (income > 0) {
@@ -635,13 +1062,26 @@
                         <span class="extra-name">${escapeHtml(extra.name)}</span>
                         <span class="extra-value">+ ${formatCurrency(extra.value)}</span>
                     </div>
-                    <button class="btn-delete-extra" data-id="${escapeHtml(extra.id)}" title="Excluir Entrada">
-                        <i data-lucide="trash-2"></i>
-                    </button>
+                    <div class="extra-actions">
+                        <button class="btn-edit-extra" data-id="${escapeHtml(extra.id)}" data-name="${escapeHtml(extra.name)}" data-value="${extra.value}" data-date="${escapeHtml(extra.date || '')}" title="Editar Entrada">
+                            <i data-lucide="edit-3"></i>
+                        </button>
+                        <button class="btn-delete-extra" data-id="${escapeHtml(extra.id)}" title="Excluir Entrada">
+                            <i data-lucide="trash-2"></i>
+                        </button>
+                    </div>
                 `;
                 extrasList.appendChild(div);
             });
 
+            extrasList.querySelectorAll('.btn-edit-extra').forEach((btn) => {
+                btn.onclick = () => openExtraModal({
+                    id: btn.dataset.id,
+                    name: btn.dataset.name,
+                    value: Number(btn.dataset.value),
+                    date: btn.dataset.date
+                });
+            });
             extrasList.querySelectorAll('.btn-delete-extra').forEach((btn) => {
                 btn.onclick = () => removeExtra(btn.dataset.id);
             });
@@ -655,7 +1095,8 @@
 
         // Chart
         updateChart(categories);
-        lucide.createIcons();
+        lucide.createIcons({ root: list });
+        lucide.createIcons({ root: extrasList });
     }
 
     // ==========================================
@@ -720,11 +1161,15 @@
         const isFixed = $('isFixed').checked;
         const endDate = $('endDateInput').value;
 
-        if (!name || !value || !date) {
-            showToast('Preencha todos os campos obrigatórios.', 'warning');
+        if (!name || !isPositiveFinite(value) || !isValidDateString(date)) {
+            showToast('Preencha todos os campos obrigatórios com valores válidos.', 'warning');
             return;
         }
-        if (isFixed && !endDate) {
+        if (name.length > MAX_TEXT_LENGTH) {
+            showToast(`A descrição deve ter no máximo ${MAX_TEXT_LENGTH} caracteres.`, 'warning');
+            return;
+        }
+        if (isFixed && !isValidDateString(endDate)) {
             showToast('Informe a data final da conta fixa.', 'warning');
             return;
         }
@@ -739,6 +1184,11 @@
                 const billsRef = getBillsCollection();
                 const originalGroupId = billsRef.doc().id;
                 const installments = listInstallments(date, endDate);
+                if (installments.length > MAX_FIXED_MONTHS) {
+                    showToast(`Limite máximo de ${MAX_FIXED_MONTHS} meses por conta fixa.`, 'warning');
+                    hideLoading();
+                    return;
+                }
                 const batch = db.batch();
                 const createdMonths = new Set();
 
@@ -759,6 +1209,7 @@
                 );
                 showToast('Despesa adicionada!', 'success');
             }
+            invalidateAccumulatedCache();
             clearBillForm();
             toggleExpenseForm(false);
         } catch (err) {
@@ -785,6 +1236,7 @@
 
         try {
             await getBillsCollection().doc(id).delete();
+            invalidateAccumulatedCache();
             showToast('Despesa excluída.', 'success');
         } catch (err) {
             console.error('Erro ao excluir:', err);
@@ -807,7 +1259,7 @@
 
     function showIncomeConfirm() {
         const value = Number($('incomeInput').value);
-        if (!value || value <= 0) {
+        if (!isPositiveFinite(value)) {
             showToast('Informe um valor de renda válido.', 'warning');
             return;
         }
@@ -818,7 +1270,7 @@
         const value = Number($('incomeInput').value);
         hideModal('incomeModal');
 
-        if (!value || value <= 0) return;
+        if (!isPositiveFinite(value)) return;
 
         showLoading();
         try {
@@ -833,9 +1285,11 @@
                 });
 
                 await batch.commit();
+                invalidateAccumulatedCache();
                 showToast(`Renda definida para ${months.length} meses.`, 'success');
             } else {
                 await getUserRef().collection('income').doc(state.currentMonth).set({ value });
+                invalidateAccumulatedCache();
                 showToast('Renda do mês definida!', 'success');
             }
         } catch (err) {
@@ -871,43 +1325,72 @@
         lucide.createIcons({ root: btn });
     }
 
-    function openExtraModal() {
-        $('extraNameInput').value = '';
-        $('extraValueInput').value = '';
-        
-        // Define data padrão de hoje (fuso local YYYY-MM-DD)
-        const now = new Date();
-        const y = now.getFullYear();
-        const m = String(now.getMonth() + 1).padStart(2, '0');
-        const d = String(now.getDate()).padStart(2, '0');
-        $('extraDateInput').value = `${y}-${m}-${d}`;
-        
+    function openExtraModal(extra = null) {
+        const isEdit = Boolean(extra && extra.id);
+        $('extraEditId').value = isEdit ? extra.id : '';
+        $('extraNameInput').value = isEdit ? (extra.name || '') : '';
+        $('extraValueInput').value = isEdit ? (extra.value || '') : '';
+
+        if (isEdit && isValidDateString(extra.date)) {
+            $('extraDateInput').value = extra.date;
+        } else {
+            const now = new Date();
+            const y = now.getFullYear();
+            const m = String(now.getMonth() + 1).padStart(2, '0');
+            const d = String(now.getDate()).padStart(2, '0');
+            $('extraDateInput').value = `${y}-${m}-${d}`;
+        }
+
+        const titleEl = $('extraModalTitle');
+        if (titleEl) {
+            titleEl.innerHTML = isEdit
+                ? '<i data-lucide="edit-3"></i> Editar Renda Extra'
+                : '<i data-lucide="trending-up"></i> Adicionar Renda Extra';
+            lucide.createIcons({ root: titleEl });
+        }
+        if ($('extraSaveLabel')) {
+            $('extraSaveLabel').textContent = isEdit ? 'SALVAR' : 'ADICIONAR';
+        }
+
         showModal('extraIncomeModal');
     }
 
     async function addExtraIncome() {
+        const editId = $('extraEditId').value.trim();
         const name = $('extraNameInput').value.trim();
         const value = Number($('extraValueInput').value);
         const date = $('extraDateInput').value;
 
-        if (!value || !date) {
-            showToast('Preencha o valor e a data.', 'warning');
+        if (!isPositiveFinite(value) || !isValidDateString(date)) {
+            showToast('Preencha um valor positivo e uma data válida.', 'warning');
+            return;
+        }
+        if (name.length > MAX_TEXT_LENGTH) {
+            showToast(`A descrição deve ter no máximo ${MAX_TEXT_LENGTH} caracteres.`, 'warning');
             return;
         }
 
+        const payload = {
+            name: name || 'Renda Extra',
+            value: value,
+            date: date,
+            month: getMonthKeyFromDate(date)
+        };
+
         showLoading();
         try {
-            await getUserRef().collection('extras').add({
-                name: name || 'Renda Extra',
-                value: value,
-                date: date,
-                month: getMonthKeyFromDate(date)
-            });
+            if (editId) {
+                await getUserRef().collection('extras').doc(editId).update(payload);
+                showToast('Renda extra atualizada!', 'success');
+            } else {
+                await getUserRef().collection('extras').add(payload);
+                showToast('Entrada adicionada com sucesso!', 'success');
+            }
+            invalidateAccumulatedCache();
             hideModal('extraIncomeModal');
-            showToast('Entrada adicionada com sucesso!', 'success');
         } catch (err) {
-            console.error('Erro ao adicionar renda extra:', err);
-            showToast('Erro ao cadastrar renda extra.', 'error');
+            console.error('Erro ao salvar renda extra:', err);
+            showToast('Erro ao salvar renda extra.', 'error');
         } finally {
             hideLoading();
         }
@@ -920,6 +1403,7 @@
         showLoading();
         try {
             await getUserRef().collection('extras').doc(id).delete();
+            invalidateAccumulatedCache();
             showToast('Entrada excluída.', 'success');
         } catch (err) {
             console.error('Erro ao excluir renda extra:', err);
@@ -960,13 +1444,21 @@
         const endDate = $('editEndDateInput').value;
         const originalGroupId = $('editOriginalGroupId').value || null;
 
-        if (!name || !value || !date) {
-            showToast('Preencha todos os campos obrigatórios.', 'warning');
+        if (!name || !isPositiveFinite(value) || !isValidDateString(date)) {
+            showToast('Preencha todos os campos obrigatórios com valores válidos.', 'warning');
+            return;
+        }
+        if (name.length > MAX_TEXT_LENGTH) {
+            showToast(`A descrição deve ter no máximo ${MAX_TEXT_LENGTH} caracteres.`, 'warning');
             return;
         }
 
-        if (isFixed && !endDate) {
+        if (isFixed && !isValidDateString(endDate)) {
             showToast('Informe a data final da conta fixa.', 'warning');
+            return;
+        }
+        if (isFixed && endDate < date) {
+            showToast('A data final precisa ser maior ou igual à data inicial.', 'warning');
             return;
         }
 
@@ -1001,6 +1493,11 @@
             if (isFixed && !currentBill.isFixed) {
                 newGroupId = billId;
                 const installments = listInstallments(date, endDate);
+                if (installments.length > MAX_FIXED_MONTHS) {
+                    showToast(`Limite máximo de ${MAX_FIXED_MONTHS} meses por conta fixa.`, 'warning');
+                    hideLoading();
+                    return;
+                }
                 const batch = db.batch();
                 const createdMonths = new Set([nextMonth]);
                 
@@ -1016,6 +1513,7 @@
             }
 
             await billRef.update({ name, value, date, category, isFixed, endDate: isFixed ? endDate : null, originalGroupId: isFixed ? newGroupId : null, month: nextMonth });
+            invalidateAccumulatedCache();
             closeEditModal();
             showToast('Despesa atualizada!', 'success');
         } catch (err) {
@@ -1045,7 +1543,7 @@
         const title = prompt('Digite o seu nome:');
         if (!title || !title.trim()) return;
 
-        const trimmed = title.trim();
+        const trimmed = title.trim().slice(0, 60);
         getUserRef().collection('settings').doc('profile').set({ appTitle: trimmed }, { merge: true })
             .then(() => {
                 $('titleText').textContent = trimmed;
@@ -1055,26 +1553,177 @@
     }
 
     // ==========================================
+    //  MONTH / YEAR NAVIGATOR
+    // ==========================================
+
+    function ensureYearOption(year) {
+        const yearSelect = $('yearSelect');
+        if (!yearSelect) return;
+        const yearStr = String(year);
+        if (!Array.from(yearSelect.options).some((opt) => opt.value === yearStr)) {
+            const opt = document.createElement('option');
+            opt.value = yearStr;
+            opt.textContent = yearStr;
+            yearSelect.appendChild(opt);
+            const sorted = Array.from(yearSelect.options).sort((a, b) => Number(a.value) - Number(b.value));
+            yearSelect.innerHTML = '';
+            sorted.forEach((o) => yearSelect.appendChild(o));
+        }
+    }
+
+    function syncMonthNavigatorUI() {
+        const monthSelect = $('monthSelect');
+        const yearSelect = $('yearSelect');
+        if (!monthSelect || !yearSelect) return;
+        const { year, month } = parseMonthKey(state.currentMonth);
+        ensureYearOption(year);
+        monthSelect.value = String(month).padStart(2, '0');
+        yearSelect.value = String(year);
+    }
+
+    function setCurrentMonth(newMonthKey) {
+        if (!/^\d{4}-\d{2}$/.test(newMonthKey) || newMonthKey === state.currentMonth) return;
+        state.currentMonth = newMonthKey;
+        syncMonthNavigatorUI();
+        startRealtime();
+    }
+
+    function initMonthNavigator() {
+        const yearSelect = $('yearSelect');
+        const monthSelect = $('monthSelect');
+        const btnPrev = $('btnPrevMonth');
+        const btnNext = $('btnNextMonth');
+        if (!yearSelect || !monthSelect) return;
+
+        const baseYear = new Date().getFullYear();
+        yearSelect.innerHTML = '';
+        for (let y = baseYear - 5; y <= baseYear + 10; y++) {
+            const opt = document.createElement('option');
+            opt.value = String(y);
+            opt.textContent = String(y);
+            yearSelect.appendChild(opt);
+        }
+
+        syncMonthNavigatorUI();
+
+        const onSelectChange = () => {
+            setCurrentMonth(`${yearSelect.value}-${monthSelect.value}`);
+        };
+        monthSelect.addEventListener('change', onSelectChange);
+        yearSelect.addEventListener('change', onSelectChange);
+
+        if (btnPrev) {
+            btnPrev.addEventListener('click', () => {
+                setCurrentMonth(addMonthsToMonthKey(state.currentMonth, -1));
+            });
+        }
+        if (btnNext) {
+            btnNext.addEventListener('click', () => {
+                setCurrentMonth(addMonthsToMonthKey(state.currentMonth, 1));
+            });
+        }
+    }
+
+    // ==========================================
+    //  PRIVACY VISUAL MODE & SHORTCUTS
+    // ==========================================
+
+    const HIDE_VALUES_KEY = 'financas_hide_values';
+
+    function applyHideValues(hidden) {
+        document.body.classList.toggle('hide-values', hidden);
+        const btn = $('btnToggleHideValues');
+        if (btn) {
+            btn.classList.toggle('active', hidden);
+            btn.innerHTML = hidden ? '<i data-lucide="eye-off"></i>' : '<i data-lucide="eye"></i>';
+            btn.title = hidden ? 'Mostrar valores (Alt+P)' : 'Ocultar valores (Alt+P)';
+            lucide.createIcons({ root: btn });
+        }
+    }
+
+    function toggleHideValues() {
+        const next = !document.body.classList.contains('hide-values');
+        applyHideValues(next);
+        try {
+            localStorage.setItem(HIDE_VALUES_KEY, next ? '1' : '0');
+        } catch {
+            // Ignora indisponibilidade de localStorage
+        }
+    }
+
+    function initPrivacyVisualMode() {
+        let hidden = false;
+        try {
+            hidden = localStorage.getItem(HIDE_VALUES_KEY) === '1';
+        } catch {
+            hidden = false;
+        }
+        applyHideValues(hidden);
+    }
+
+    function bindKeyboardShortcuts() {
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') {
+                document.querySelectorAll('.modal-overlay.active').forEach((m) => m.classList.remove('active'));
+                return;
+            }
+            if (!state.userId || !e.altKey) return;
+
+            const key = e.key.toLowerCase();
+            if (key === 'p') {
+                e.preventDefault();
+                toggleHideValues();
+            } else if (key === 'n') {
+                e.preventDefault();
+                toggleExpenseForm(true);
+                if ($('nameInput')) $('nameInput').focus();
+            } else if (key === 'e') {
+                e.preventDefault();
+                openExtraModal();
+            } else if (e.key === 'ArrowLeft') {
+                e.preventDefault();
+                setCurrentMonth(addMonthsToMonthKey(state.currentMonth, -1));
+            } else if (e.key === 'ArrowRight') {
+                e.preventDefault();
+                setCurrentMonth(addMonthsToMonthKey(state.currentMonth, 1));
+            }
+        });
+    }
+
+    function registerOfflineServiceWorker() {
+        if ('serviceWorker' in navigator) {
+            navigator.serviceWorker.register('/sw.js').catch(() => {
+                // Ignora se SW não estiver disponível no ambiente atual
+            });
+        }
+    }
+
+    // ==========================================
     //  EVENT BINDINGS
     // ==========================================
 
     function bindEvents() {
-        // Month picker
-        const picker = $('monthPicker');
-        picker.value = state.currentMonth;
-        picker.addEventListener('change', (e) => {
-            state.currentMonth = e.target.value;
-            startRealtime();
-        });
+        // Month / Year navigator
+        initMonthNavigator();
 
         // Login
         $('btnLogin').addEventListener('click', handleLogin);
+        if ($('btnForgotPassword')) $('btnForgotPassword').addEventListener('click', handleForgotPassword);
         $('loginPass').addEventListener('keydown', (e) => {
             if (e.key === 'Enter') handleLogin();
         });
 
         // Logout
         $('btnLogout').addEventListener('click', logout);
+
+        // Privacy / LGPD & Hide Values
+        if ($('btnToggleHideValues')) $('btnToggleHideValues').addEventListener('click', toggleHideValues);
+        if ($('btnPrivacy')) $('btnPrivacy').addEventListener('click', openPrivacyModal);
+        if ($('btnLoginPrivacy')) $('btnLoginPrivacy').addEventListener('click', openPrivacyModal);
+        if ($('btnClosePrivacy')) $('btnClosePrivacy').addEventListener('click', () => hideModal('privacyModal'));
+        if ($('btnTogglePush')) $('btnTogglePush').addEventListener('click', togglePushConsent);
+        if ($('btnExportData')) $('btnExportData').addEventListener('click', exportUserData);
+        if ($('btnDeleteAllData')) $('btnDeleteAllData').addEventListener('click', deleteAllUserData);
 
         // PC mode
         $('pcModeToggle').addEventListener('change', function () {
@@ -1096,7 +1745,7 @@
         });
 
         // Extra Income Modals/Actions
-        $('btnShowAddExtra').addEventListener('click', openExtraModal);
+        $('btnShowAddExtra').addEventListener('click', () => openExtraModal());
         $('btnSaveExtra').addEventListener('click', addExtraIncome);
         $('btnCloseExtra').addEventListener('click', () => hideModal('extraIncomeModal'));
 
@@ -1132,6 +1781,9 @@
 
     function init() {
         bindEvents();
+        bindKeyboardShortcuts();
+        initPrivacyVisualMode();
+        registerOfflineServiceWorker();
         lucide.createIcons();
     }
 

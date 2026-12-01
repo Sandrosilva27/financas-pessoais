@@ -2,21 +2,31 @@ import webpush from 'web-push';
 import dotenv from 'dotenv';
 dotenv.config();
 
-webpush.setVapidDetails(
-    process.env.VAPID_MAILTO || 'mailto:suporte@seudominio.com',
-    process.env.VAPID_PUBLIC_KEY,
-    process.env.VAPID_PRIVATE_KEY
-);
+const vapidConfigured = Boolean(process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY);
+
+if (vapidConfigured) {
+    webpush.setVapidDetails(
+        process.env.VAPID_MAILTO || 'mailto:suporte@seudominio.com',
+        process.env.VAPID_PUBLIC_KEY,
+        process.env.VAPID_PRIVATE_KEY
+    );
+} else {
+    console.error('[SEGURANÇA] Chaves VAPID_PUBLIC_KEY / VAPID_PRIVATE_KEY não configuradas.');
+}
 
 export const enviarNotificacao = async (subscription, payload) => {
+    if (!vapidConfigured) {
+        return { success: false, error: 'vapid_not_configured' };
+    }
     try {
         await webpush.sendNotification(subscription, JSON.stringify(payload));
         return { success: true };
     } catch (error) {
-        console.error('Erro ao enviar push:', error.statusCode, error.body);
+        // Não logar error.body para evitar vazamento de endpoints/chaves de push
+        console.error('Erro ao enviar push (status):', error.statusCode || 'unknown');
         if (error.statusCode === 410 || error.statusCode === 404) {
             return { success: false, error: 'gone' };
         }
-        return { success: false, error: error.message };
+        return { success: false, error: error.statusCode ? `http_${error.statusCode}` : 'send_failed' };
     }
 };

@@ -11,19 +11,30 @@
     <link rel="apple-touch-icon" href="logo.png">
     <link rel="manifest" href="manifest.json">
 
-    <link rel="stylesheet" href="styles.css?v=1.3">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap">
+    <link rel="stylesheet" href="styles.css?v=1.5">
     
-    <!-- Lucide Icons -->
-    <script src="https://unpkg.com/lucide@latest"></script>
-    <!-- Chart.js -->
-    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <!-- Lucide Icons (versão fixada) -->
+    <script defer src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+    <!-- Chart.js (versão fixada) -->
+    <script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
     <!-- Firebase -->
-    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-messaging-compat.js"></script>
+    <script defer src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+    <script defer src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+    <script defer src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+    <script defer src="https://www.gstatic.com/firebasejs/10.12.2/firebase-messaging-compat.js"></script>
+    <script defer src="app.js?v=1.6"></script>
 </head>
 <body>
+
+<!-- Tela de Carregamento (Frames) -->
+<section id="view-loading" class="active" style="position: fixed; inset: 0; z-index: 100000; display: flex; align-items: center; justify-content: center; background: radial-gradient(ellipse at center, #313E51 0%, #303C4A 45%, #2E3C49 75%, #2D3D4A 100%); transition: opacity 0.5s ease, visibility 0.5s ease;">
+    <div class="loading-frame-wrapper" style="width: 88%; max-width: 480px; aspect-ratio: 16/9; display: flex; align-items: center; justify-content: center; -webkit-mask-image: radial-gradient(ellipse 68% 68% at 50% 50%, #000 50%, transparent 90%); mask-image: radial-gradient(ellipse 68% 68% at 50% 50%, #000 50%, transparent 90%); transform: translateZ(0); -webkit-transform: translateZ(0);">
+        <img id="loading-animation" class="loading-frame-img" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" style="width: 100%; height: 100%; object-fit: contain;" alt="Carregando...">
+    </div>
+</section>
 
 <!-- Toast Notifications -->
 <div id="toast-container"></div>
@@ -42,16 +53,26 @@
         <h1>Controle Financeiro</h1>
         <div class="input-container">
             <span class="input-icon"><i data-lucide="mail"></i></span>
-            <input type="email" id="loginEmail" placeholder="E-mail">
+            <input type="email" id="loginEmail" placeholder="E-mail" autocomplete="email">
         </div>
         <div class="input-container">
             <span class="input-icon"><i data-lucide="lock"></i></span>
-            <input type="password" id="loginPass" placeholder="Senha">
+            <input type="password" id="loginPass" placeholder="Senha" autocomplete="current-password">
         </div>
         <button id="btnLogin" class="btn-login">
             <i data-lucide="log-in"></i>
             Acessar Painel
         </button>
+        <div class="login-links">
+            <button id="btnForgotPassword" type="button" class="btn-privacy-link">
+                <i data-lucide="key-round"></i>
+                Esqueci minha senha
+            </button>
+            <button id="btnLoginPrivacy" type="button" class="btn-privacy-link">
+                <i data-lucide="shield-check"></i>
+                Privacidade e LGPD
+            </button>
+        </div>
         <!-- Registro removido conforme solicitado -->
     </div>
 </div>
@@ -68,6 +89,12 @@
                 <input type="checkbox" id="pcModeToggle">
                 <span class="slider"></span>
             </label>
+            <button id="btnToggleHideValues" class="btn-privacy" title="Ocultar/Mostrar valores (Alt+P)" aria-label="Ocultar ou mostrar valores">
+                <i data-lucide="eye"></i>
+            </button>
+            <button id="btnPrivacy" class="btn-privacy" title="Privacidade e Direitos LGPD" aria-label="Privacidade e Direitos LGPD">
+                <i data-lucide="shield-check"></i>
+            </button>
             <button id="btnLogout" class="btn-logout">
                 <i data-lucide="log-out"></i>
                 Sair
@@ -75,7 +102,31 @@
         </div>
     </div>
 
-    <input type="month" id="monthPicker" class="month-selector">
+    <div class="month-nav" aria-label="Selecionar mês e ano">
+        <button type="button" id="btnPrevMonth" class="month-nav-btn" title="Mês anterior" aria-label="Mês anterior">
+            <i data-lucide="chevron-left"></i>
+        </button>
+        <div class="month-select-group">
+            <select id="monthSelect" class="month-select" aria-label="Mês">
+                <option value="01">Janeiro</option>
+                <option value="02">Fevereiro</option>
+                <option value="03">Março</option>
+                <option value="04">Abril</option>
+                <option value="05">Maio</option>
+                <option value="06">Junho</option>
+                <option value="07">Julho</option>
+                <option value="08">Agosto</option>
+                <option value="09">Setembro</option>
+                <option value="10">Outubro</option>
+                <option value="11">Novembro</option>
+                <option value="12">Dezembro</option>
+            </select>
+            <select id="yearSelect" class="year-select" aria-label="Ano"></select>
+        </div>
+        <button type="button" id="btnNextMonth" class="month-nav-btn" title="Próximo mês" aria-label="Próximo mês">
+            <i data-lucide="chevron-right"></i>
+        </button>
+    </div>
 
     <div class="balance-card">
         <div class="balance-label">SALDO DO MÊS</div>
@@ -146,8 +197,8 @@
                     Nova Despesa
                 </h3>
                 <div class="form-grid">
-                    <input type="text" id="nameInput" placeholder="Descrição" class="full-width">
-                    <input type="number" id="valueInput" placeholder="Valor R$">
+                    <input type="text" id="nameInput" placeholder="Descrição" class="full-width" maxlength="120">
+                    <input type="number" id="valueInput" placeholder="Valor R$" min="0.01" step="0.01">
                     <input type="date" id="dateInput">
                     <select id="categoryInput" class="full-width">
                         <option value="Moradia">Moradia</option>
@@ -210,8 +261,8 @@
         <h3><i data-lucide="edit-3"></i> Editar Despesa</h3>
         <input type="hidden" id="editId">
         <input type="hidden" id="editOriginalGroupId">
-        <input type="text" id="editName" placeholder="Descrição">
-        <input type="number" id="editValue" placeholder="Valor R$">
+        <input type="text" id="editName" placeholder="Descrição" maxlength="120">
+        <input type="number" id="editValue" placeholder="Valor R$" min="0.01" step="0.01">
         <input type="date" id="editDate">
         <select id="editCategory" class="full-width" style="margin-bottom: 10px;">
             <option value="Moradia">Moradia</option>
@@ -269,18 +320,44 @@
 <!-- ===== EXTRA INCOME MODAL ===== -->
 <div id="extraIncomeModal" class="modal-overlay">
     <div class="modal-box">
-        <h3><i data-lucide="trending-up"></i> Adicionar Renda Extra</h3>
-        <input type="text" id="extraNameInput" placeholder="Descrição (ex: Venda, Bônus, Freelance)">
-        <input type="number" id="extraValueInput" placeholder="Valor R$">
+        <h3 id="extraModalTitle"><i data-lucide="trending-up"></i> Adicionar Renda Extra</h3>
+        <input type="hidden" id="extraEditId">
+        <input type="text" id="extraNameInput" placeholder="Descrição (ex: Venda, Bônus, Freelance)" maxlength="120">
+        <input type="number" id="extraValueInput" placeholder="Valor R$" min="0.01" step="0.01">
         <input type="date" id="extraDateInput">
         <button id="btnSaveExtra" class="btn-save" style="margin-bottom: 10px;">
             <i data-lucide="check"></i>
-            ADICIONAR
+            <span id="extraSaveLabel">ADICIONAR</span>
         </button>
         <button id="btnCloseExtra" class="btn-cancel">VOLTAR</button>
     </div>
 </div>
 
-<script src="app.js"></script>
+<!-- ===== PRIVACY / LGPD MODAL ===== -->
+<div id="privacyModal" class="modal-overlay">
+    <div class="modal-box privacy-modal-box">
+        <h3><i data-lucide="shield-check"></i> Privacidade e LGPD</h3>
+        <div class="privacy-summary">
+            <p><strong>Dados tratados:</strong> e-mail de autenticação, nome de exibição, lançamentos financeiros (rendas e despesas) e, mediante seu consentimento, assinatura de notificações Push.</p>
+            <p><strong>Base legal (Lei 13.709/2018):</strong> execução do serviço solicitado (Art. 7º, V) e consentimento expresso para notificações (Art. 7º, I). Seus dados ficam isolados na sua conta no Firebase/Google Cloud e não usamos cookies de rastreamento ou publicidade.</p>
+        </div>
+        <div id="privacyUserControls" class="privacy-controls" style="display:none;">
+            <button id="btnTogglePush" type="button" class="btn-privacy-action">
+                <i data-lucide="bell"></i>
+                <span id="pushStatusLabel">Ativar Notificações Push</span>
+            </button>
+            <button id="btnExportData" type="button" class="btn-privacy-action">
+                <i data-lucide="download"></i>
+                Exportar Meus Dados (JSON)
+            </button>
+            <button id="btnDeleteAllData" type="button" class="btn-privacy-danger">
+                <i data-lucide="trash-2"></i>
+                Apagar Todos os Meus Dados
+            </button>
+        </div>
+        <button id="btnClosePrivacy" type="button" class="btn-cancel">FECHAR</button>
+    </div>
+</div>
+
 </body>
 </html>
