@@ -266,6 +266,55 @@
         });
     }
 
+    function askFixedScopeChoice({ title, message, options }) {
+        return new Promise((resolve) => {
+            const modal = $('fixedScopeModal');
+            const titleEl = $('fixedScopeTitle');
+            const msgEl = $('fixedScopeMessage');
+            const optionsEl = $('fixedScopeOptions');
+            const cancelBtn = $('fixedScopeCancel');
+
+            if (!modal || !optionsEl || !cancelBtn) {
+                resolve(null);
+                return;
+            }
+
+            if (titleEl) {
+                titleEl.innerHTML = `<i data-lucide="repeat"></i> ${escapeHtml(title || 'Conta Fixa')}`;
+            }
+            if (msgEl) {
+                msgEl.textContent = message || 'Como deseja aplicar esta ação?';
+            }
+
+            optionsEl.innerHTML = '';
+            let settled = false;
+
+            const finish = (choice) => {
+                if (settled) return;
+                settled = true;
+                modal.classList.remove('active');
+                resolve(choice);
+            };
+
+            options.forEach((opt) => {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = `btn-scope-option scope-${opt.variant || 'secondary'}`;
+                btn.innerHTML = `<i data-lucide="${escapeHtml(opt.icon || 'check')}"></i><span>${escapeHtml(opt.label)}</span>`;
+                btn.onclick = () => finish(opt.value);
+                optionsEl.appendChild(btn);
+            });
+
+            cancelBtn.onclick = () => finish(null);
+            modal.onclick = (e) => {
+                if (e.target === modal) finish(null);
+            };
+
+            modal.classList.add('active');
+            lucide.createIcons({ root: modal });
+        });
+    }
+
     function showModal(id) {
         $(id).classList.add('active');
     }
@@ -284,6 +333,28 @@
 
     function getBillsCollection() {
         return getUserRef().collection('bills');
+    }
+
+    async function commitBatchOperations(operations) {
+        if (!operations.length) return;
+        for (let i = 0; i < operations.length; i += 400) {
+            const batch = db.batch();
+            operations.slice(i, i + 400).forEach((op) => {
+                if (op.type === 'delete') {
+                    batch.delete(op.ref);
+                } else if (op.type === 'update') {
+                    batch.update(op.ref, op.data);
+                } else {
+                    batch.set(op.ref, op.data, op.options || {});
+                }
+            });
+            await batch.commit();
+        }
+    }
+
+    function refreshAccumulatedBalance() {
+        invalidateAccumulatedCache();
+        loadAccumulatedForMonth(state.currentMonth);
     }
 
     async function calculateAccumulatedBalance() {
@@ -1515,16 +1586,151 @@
     }
 
     async function removeBill(id) {
+        const billsRef = getBillsCollection();
+        let billDoc;
+        try {
+            billDoc = await billsRef.doc(id).get();
+        } catch (err) {
+            console.error('Erro ao consultar despesa:', err);
+            showToast('Erro ao consultar despesa.', 'error');
+            return;
+        }
+
+        if (!billDoc.exists) {
+            showToast('Despesa não encontrada.', 'warning');
+            return;
+        }
+
+        const currentBill = normalizeBillDoc(billDoc);
+
+        if (currentBill.isFixed) {
+            const groupId = currentBill.originalGroupId || currentBill.id;
+            let groupItems = [];
+            try {
+                const groupSnap = await billsRef.where('originalGroupId', '==', groupId).get();
+                const mapById = new Map();
+                groupSnap.docs.forEach((d) => mapById.set(d.id, { id: d.id, ref: d.ref, bill: normalizeBillDoc(d) }));
+                if (!mapById.has(billDoc.id)) {
+                    mapById.set(billDoc.id, { id: billDoc.id, ref: billDoc.ref, bill: currentBill });
+                }
+                groupItems = Array.from(mapById.values());
+            } catch (err) {
+                console.error('Erro ao buscar parcelas da conta fixa:', err);
+                showToast('Erro ao carregar parcelas da conta fixa.', 'error');
+                return;
+            }
+
+            if (groupItems.length > 1) {
+                const hasFuture = groupItems.some((x) => x.id !== currentBill.id && x.bill.month > currentBill.month);
+                const hasPast = groupItems.some((x) => x.id !== currentBill.id && x.bill.month < currentBill.month);
+
+                const scopeOptions = [
+                    { value: 'only_this', label: 'Somente este mês', icon: 'calendar', variant: 'primary' }
+                ];
+                if (hasFuture) {
+                    scopeOptions.push({
+                        value: 'this_and_future',
+                        label: 'Este mês e os próximos',
+                        icon: 'fast-forward',
+                        variant: 'warning'
+                    });
+                }
+                if (hasPast || !hasFuture) {
+                    scopeOptions.push({
+                        value: 'all',
+                        label: 'Todas as parcelas',
+                        icon: 'trash-2',
+                        variant: 'danger'
+                    });
+                }
+
+                const choice = await askFixedScopeChoice({
+                    title: 'Excluir Conta Fixa',
+                    message: 'Quais parcelas desta conta fixa deseja excluir?',
+                    options: scopeOptions
+                });
+                if (!choice) return;
+
+                showLoading();
+                try {
+                    const ops = [];
+                    let deletedCount = 0;
+
+                    if (choice === 'only_this') {
+                        ops.push({ type: 'delete', ref: billDoc.ref });
+                        deletedCount = 1;
+
+                        const remaining = groupItems
+                            .filter((x) => x.id !== currentBill.id)
+                            .sort((a, b) => a.bill.date.localeCompare(b.bill.date));
+
+                        if (remaining.length > 0) {
+                            const newEndDate = remaining[remaining.length - 1].bill.date;
+                            remaining.forEach((x) => {
+                                if (x.bill.endDate !== newEndDate) {
+                                    ops.push({
+                                        type: 'set',
+                                        ref: x.ref,
+                                        data: createBillPayload({ ...x.bill, endDate: newEndDate })
+                                    });
+                                }
+                            });
+                        }
+                    } else if (choice === 'this_and_future') {
+                        const toDelete = groupItems.filter((x) => x.bill.month >= currentBill.month);
+                        const remainingPast = groupItems
+                            .filter((x) => x.bill.month < currentBill.month)
+                            .sort((a, b) => a.bill.date.localeCompare(b.bill.date));
+
+                        toDelete.forEach((x) => ops.push({ type: 'delete', ref: x.ref }));
+                        deletedCount = toDelete.length;
+
+                        if (remainingPast.length > 0) {
+                            const newEndDate = remainingPast[remainingPast.length - 1].bill.date;
+                            remainingPast.forEach((x) => {
+                                if (x.bill.endDate !== newEndDate) {
+                                    ops.push({
+                                        type: 'set',
+                                        ref: x.ref,
+                                        data: createBillPayload({ ...x.bill, endDate: newEndDate })
+                                    });
+                                }
+                            });
+                        }
+                    } else if (choice === 'all') {
+                        groupItems.forEach((x) => ops.push({ type: 'delete', ref: x.ref }));
+                        deletedCount = groupItems.length;
+                    }
+
+                    await commitBatchOperations(ops);
+                    refreshAccumulatedBalance();
+                    showToast(
+                        deletedCount === 1 ? 'Parcela excluída.' : `${deletedCount} parcelas excluídas.`,
+                        'success'
+                    );
+                } catch (err) {
+                    console.error('Erro ao excluir parcelas:', err);
+                    showToast('Erro ao excluir conta fixa.', 'error');
+                } finally {
+                    hideLoading();
+                }
+                return;
+            }
+        }
+
         const confirmed = await showConfirm('Tem certeza que deseja excluir esta despesa?');
         if (!confirmed) return;
 
+        showLoading();
         try {
-            await getBillsCollection().doc(id).delete();
-            invalidateAccumulatedCache();
+            await billsRef.doc(id).delete();
+            refreshAccumulatedBalance();
             showToast('Despesa excluída.', 'success');
         } catch (err) {
             console.error('Erro ao excluir:', err);
             showToast('Erro ao excluir despesa.', 'error');
+        } finally {
+            hideLoading();
         }
     }
 
@@ -1746,9 +1952,10 @@
             return;
         }
 
+        const billsRef = getBillsCollection();
         showLoading();
         try {
-            const billRef = getBillsCollection().doc(billId);
+            const billRef = billsRef.doc(billId);
             const billDoc = await billRef.get();
 
             if (!billDoc.exists) {
@@ -1759,47 +1966,372 @@
 
             const currentBill = normalizeBillDoc(billDoc);
             const nextMonth = getMonthKeyFromDate(date);
+            const newDay = getDayFromDate(date);
 
-            if (currentBill.isFixed && currentBill.originalGroupId && nextMonth !== currentBill.month) {
-                const dup = await getBillsCollection()
-                    .where('originalGroupId', '==', currentBill.originalGroupId)
-                    .where('month', '==', nextMonth)
-                    .get();
-
-                if (dup.docs.some((doc) => doc.id !== billId)) {
-                    showToast('Já existe uma parcela desta conta fixa no mês informado.', 'warning');
-                    hideLoading();
-                    return;
-                }
+            // 1. Despesa avulsa continua avulsa
+            if (!currentBill.isFixed && !isFixed) {
+                await billRef.set(
+                    createBillPayload({
+                        name,
+                        value,
+                        category,
+                        paid: currentBill.paid,
+                        isFixed: false,
+                        originalGroupId: null,
+                        month: nextMonth,
+                        date,
+                        endDate: null
+                    })
+                );
+                refreshAccumulatedBalance();
+                closeEditModal();
+                showToast('Despesa atualizada!', 'success');
+                return;
             }
 
-            let newGroupId = originalGroupId;
-            if (isFixed && !currentBill.isFixed) {
-                newGroupId = billId;
+            // 2. Despesa avulsa convertida em Conta Fixa
+            if (!currentBill.isFixed && isFixed) {
+                const newGroupId = billId;
                 const installments = listInstallments(date, endDate);
                 if (installments.length > MAX_FIXED_MONTHS) {
                     showToast(`Limite máximo de ${MAX_FIXED_MONTHS} meses por conta fixa.`, 'warning');
-                    hideLoading();
                     return;
                 }
-                const batch = db.batch();
+
+                const ops = [
+                    {
+                        type: 'set',
+                        ref: billRef,
+                        data: createBillPayload({
+                            name,
+                            value,
+                            category,
+                            paid: currentBill.paid,
+                            isFixed: true,
+                            originalGroupId: newGroupId,
+                            month: nextMonth,
+                            date,
+                            endDate
+                        })
+                    }
+                ];
+
                 const createdMonths = new Set([nextMonth]);
-                
                 installments.forEach((inst) => {
                     if (createdMonths.has(inst.month)) return;
                     createdMonths.add(inst.month);
-                    batch.set(
-                        getBillsCollection().doc(buildFixedBillDocId(newGroupId, inst.month)),
-                        createBillPayload({ name, value, category, paid: false, isFixed: true, originalGroupId: newGroupId, month: inst.month, date: inst.date, endDate })
-                    );
+                    ops.push({
+                        type: 'set',
+                        ref: billsRef.doc(buildFixedBillDocId(newGroupId, inst.month)),
+                        data: createBillPayload({
+                            name,
+                            value,
+                            category,
+                            paid: false,
+                            isFixed: true,
+                            originalGroupId: newGroupId,
+                            month: inst.month,
+                            date: inst.date,
+                            endDate
+                        })
+                    });
                 });
-                await batch.commit();
+
+                await commitBatchOperations(ops);
+                refreshAccumulatedBalance();
+                closeEditModal();
+                showToast(`Conta fixa configurada (${installments.length} parcelas).`, 'success');
+                return;
             }
 
-            await billRef.update({ name, value, date, category, isFixed, endDate: isFixed ? endDate : null, originalGroupId: isFixed ? newGroupId : null, month: nextMonth });
-            invalidateAccumulatedCache();
+            // Carrega todas as parcelas pertencentes ao mesmo grupo da Conta Fixa
+            const groupId = currentBill.originalGroupId || originalGroupId || billId;
+            const groupSnap = await billsRef.where('originalGroupId', '==', groupId).get();
+            const mapById = new Map();
+            groupSnap.docs.forEach((d) => mapById.set(d.id, { id: d.id, ref: d.ref, bill: normalizeBillDoc(d) }));
+            if (!mapById.has(billId)) {
+                mapById.set(billId, { id: billId, ref: billRef, bill: currentBill });
+            }
+            const allGroupItems = Array.from(mapById.values());
+            const otherItems = allGroupItems.filter((x) => x.id !== billId);
+
+            // 3. Conta Fixa desmarcada (convertida em avulsa)
+            if (currentBill.isFixed && !isFixed) {
+                const futureItems = otherItems.filter((x) => x.bill.month > currentBill.month);
+                const pastItems = otherItems
+                    .filter((x) => x.bill.month < currentBill.month)
+                    .sort((a, b) => a.bill.date.localeCompare(b.bill.date));
+
+                let unfixChoice = 'keep_future';
+                if (futureItems.length > 0) {
+                    hideLoading();
+                    const selected = await askFixedScopeChoice({
+                        title: 'Desativar Conta Fixa',
+                        message: `Existem ${futureItems.length} parcela(s) nos meses seguintes. O que deseja fazer?`,
+                        options: [
+                            {
+                                value: 'remove_future',
+                                label: 'Excluir parcelas seguintes e tornar avulsa',
+                                icon: 'trash-2',
+                                variant: 'danger'
+                            },
+                            {
+                                value: 'keep_future',
+                                label: 'Manter seguintes e desvincular só este mês',
+                                icon: 'calendar',
+                                variant: 'secondary'
+                            }
+                        ]
+                    });
+                    if (!selected) return;
+                    unfixChoice = selected;
+                    showLoading();
+                }
+
+                const ops = [
+                    {
+                        type: 'set',
+                        ref: billRef,
+                        data: createBillPayload({
+                            name,
+                            value,
+                            category,
+                            paid: currentBill.paid,
+                            isFixed: false,
+                            originalGroupId: null,
+                            month: nextMonth,
+                            date,
+                            endDate: null
+                        })
+                    }
+                ];
+
+                if (unfixChoice === 'remove_future') {
+                    futureItems.forEach((x) => ops.push({ type: 'delete', ref: x.ref }));
+                    if (pastItems.length > 0) {
+                        const newPastEndDate = pastItems[pastItems.length - 1].bill.date;
+                        pastItems.forEach((x) => {
+                            if (x.bill.endDate !== newPastEndDate) {
+                                ops.push({
+                                    type: 'set',
+                                    ref: x.ref,
+                                    data: createBillPayload({ ...x.bill, endDate: newPastEndDate })
+                                });
+                            }
+                        });
+                    }
+                }
+
+                await commitBatchOperations(ops);
+                refreshAccumulatedBalance();
+                closeEditModal();
+                showToast(
+                    unfixChoice === 'remove_future' && futureItems.length > 0
+                        ? `Conta convertida em avulsa e ${futureItems.length} parcela(s) futura(s) removida(s).`
+                        : 'Despesa desvinculada como avulsa!',
+                    'success'
+                );
+                return;
+            }
+
+            // 4. Conta Fixa continua Fixa (sincroniza parcelas, valores, datas e data final)
+            if (nextMonth !== currentBill.month && otherItems.some((x) => x.bill.month === nextMonth)) {
+                showToast('Já existe uma parcela desta conta fixa no mês informado.', 'warning');
+                return;
+            }
+
+            const lastTargetMonth = getMonthKeyFromDate(endDate);
+            const targetMonthsFromCurrent = listMonthKeysBetween(nextMonth, lastTargetMonth);
+            if (targetMonthsFromCurrent.length > MAX_FIXED_MONTHS) {
+                showToast(`Limite máximo de ${MAX_FIXED_MONTHS} meses por conta fixa.`, 'warning');
+                return;
+            }
+
+            const pastItems = otherItems.filter((x) => x.bill.month < currentBill.month && x.bill.month <= lastTargetMonth);
+            const futureItemsWithinRange = otherItems
+                .filter((x) => x.bill.month > currentBill.month && x.bill.month <= lastTargetMonth)
+                .sort((a, b) => a.bill.month.localeCompare(b.bill.month));
+            const orphanItemsBeyondEnd = otherItems.filter((x) => x.bill.month > lastTargetMonth);
+
+            const oldDay = getDayFromDate(currentBill.date);
+            const fieldsChanged =
+                name !== currentBill.name ||
+                value !== currentBill.value ||
+                category !== currentBill.category ||
+                newDay !== oldDay;
+
+            let scope = 'this_and_future';
+            if (fieldsChanged && (futureItemsWithinRange.length > 0 || pastItems.length > 0)) {
+                hideLoading();
+                const scopeOptions = [];
+                if (futureItemsWithinRange.length > 0) {
+                    scopeOptions.push({
+                        value: 'this_and_future',
+                        label: 'Este mês e os próximos',
+                        icon: 'fast-forward',
+                        variant: 'primary'
+                    });
+                }
+                scopeOptions.push({
+                    value: 'only_this',
+                    label: 'Somente este mês',
+                    icon: 'calendar',
+                    variant: futureItemsWithinRange.length > 0 ? 'secondary' : 'primary'
+                });
+                if (pastItems.length > 0) {
+                    scopeOptions.push({
+                        value: 'all',
+                        label: 'Todas as parcelas (inclui anteriores)',
+                        icon: 'layers',
+                        variant: 'secondary'
+                    });
+                }
+
+                const chosen = await askFixedScopeChoice({
+                    title: 'Editar Conta Fixa',
+                    message: 'Aplicar as alterações em quais parcelas?',
+                    options: scopeOptions
+                });
+                if (!chosen) return;
+                scope = chosen;
+                showLoading();
+            }
+
+            const ops = [];
+
+            // Atualiza a parcela que está sendo editada
+            ops.push({
+                type: 'set',
+                ref: billRef,
+                data: createBillPayload({
+                    name,
+                    value,
+                    category,
+                    paid: currentBill.paid,
+                    isFixed: true,
+                    originalGroupId: groupId,
+                    month: nextMonth,
+                    date,
+                    endDate
+                })
+            });
+
+            // Remove parcelas órfãs caso a data final tenha sido encurtada
+            orphanItemsBeyondEnd.forEach((x) => {
+                ops.push({ type: 'delete', ref: x.ref });
+            });
+
+            // Atualiza parcelas futuras já existentes dentro do intervalo
+            futureItemsWithinRange.forEach((x) => {
+                if (scope === 'this_and_future' || scope === 'all') {
+                    ops.push({
+                        type: 'set',
+                        ref: x.ref,
+                        data: createBillPayload({
+                            name,
+                            value,
+                            category,
+                            paid: x.bill.paid,
+                            isFixed: true,
+                            originalGroupId: groupId,
+                            month: x.bill.month,
+                            date: buildDateForMonth(x.bill.month, newDay),
+                            endDate
+                        })
+                    });
+                } else if (x.bill.endDate !== endDate || !x.bill.originalGroupId) {
+                    ops.push({
+                        type: 'set',
+                        ref: x.ref,
+                        data: createBillPayload({
+                            ...x.bill,
+                            isFixed: true,
+                            originalGroupId: groupId,
+                            endDate
+                        })
+                    });
+                }
+            });
+
+            // Atualiza parcelas anteriores (somente tudo se 'all', ou apenas sincroniza endDate)
+            pastItems.forEach((x) => {
+                if (scope === 'all') {
+                    ops.push({
+                        type: 'set',
+                        ref: x.ref,
+                        data: createBillPayload({
+                            name,
+                            value,
+                            category,
+                            paid: x.bill.paid,
+                            isFixed: true,
+                            originalGroupId: groupId,
+                            month: x.bill.month,
+                            date: buildDateForMonth(x.bill.month, newDay),
+                            endDate
+                        })
+                    });
+                } else if (x.bill.endDate !== endDate || !x.bill.originalGroupId) {
+                    ops.push({
+                        type: 'set',
+                        ref: x.ref,
+                        data: createBillPayload({
+                            ...x.bill,
+                            isFixed: true,
+                            originalGroupId: groupId,
+                            endDate
+                        })
+                    });
+                }
+            });
+
+            // Cria novas parcelas caso a data final tenha sido estendida
+            const existingMonths = new Set(
+                allGroupItems
+                    .filter((x) => x.id !== billId)
+                    .map((x) => x.bill.month)
+            );
+            existingMonths.add(nextMonth);
+
+            const templateBill =
+                scope === 'only_this' && futureItemsWithinRange.length > 0
+                    ? futureItemsWithinRange[futureItemsWithinRange.length - 1].bill
+                    : { name, value, category, date };
+            const templateDay = getDayFromDate(templateBill.date);
+
+            let createdNewCount = 0;
+            targetMonthsFromCurrent.forEach((monthKey) => {
+                if (existingMonths.has(monthKey)) return;
+                existingMonths.add(monthKey);
+                createdNewCount++;
+                ops.push({
+                    type: 'set',
+                    ref: billsRef.doc(buildFixedBillDocId(groupId, monthKey)),
+                    data: createBillPayload({
+                        name: templateBill.name,
+                        value: templateBill.value,
+                        category: templateBill.category,
+                        paid: false,
+                        isFixed: true,
+                        originalGroupId: groupId,
+                        month: monthKey,
+                        date: buildDateForMonth(monthKey, templateDay),
+                        endDate
+                    })
+                });
+            });
+
+            await commitBatchOperations(ops);
+            refreshAccumulatedBalance();
             closeEditModal();
-            showToast('Despesa atualizada!', 'success');
+
+            if (orphanItemsBeyondEnd.length > 0) {
+                showToast(`Conta fixa atualizada (${orphanItemsBeyondEnd.length} parcela(s) excedente(s) removida(s)).`, 'success');
+            } else if (createdNewCount > 0) {
+                showToast(`Conta fixa atualizada (+${createdNewCount} nova(s) parcela(s)).`, 'success');
+            } else {
+                showToast('Conta fixa atualizada!', 'success');
+            }
         } catch (err) {
             console.error('Erro ao editar:', err);
             showToast('Erro ao salvar alterações.', 'error');
@@ -1948,6 +2480,12 @@
     function bindKeyboardShortcuts() {
         document.addEventListener('keydown', (e) => {
             if (e.key === 'Escape') {
+                const scopeModal = $('fixedScopeModal');
+                if (scopeModal && scopeModal.classList.contains('active')) {
+                    const cancelBtn = $('fixedScopeCancel');
+                    if (cancelBtn) cancelBtn.click();
+                    return;
+                }
                 document.querySelectorAll('.modal-overlay.active').forEach((m) => m.classList.remove('active'));
                 return;
             }

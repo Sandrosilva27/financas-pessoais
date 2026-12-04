@@ -14,7 +14,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap">
-    <link rel="stylesheet" href="styles.css?v=1.7">
+    <link rel="stylesheet" href="styles.css?v=1.8">
     
     <!-- Lucide Icons (versão fixada) -->
     <script defer src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
@@ -24,7 +24,7 @@
     <script defer src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
     <script defer src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
     <script defer src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
-    <script defer src="app.js?v=1.8"></script>
+    <script defer src="app.js?v=1.9"></script>
 </head>
 <body>
 
@@ -316,6 +316,16 @@
             <button id="confirmYes" class="btn-confirm">SIM</button>
             <button id="confirmNo" class="btn-cancel">NÃO</button>
         </div>
+    </div>
+</div>
+
+<!-- ===== FIXED BILL SCOPE MODAL ===== -->
+<div id="fixedScopeModal" class="modal-overlay modal-overlay-top">
+    <div class="modal-box fixed-scope-box">
+        <h3 id="fixedScopeTitle"><i data-lucide="repeat"></i> Conta Fixa</h3>
+        <p id="fixedScopeMessage">Como deseja aplicar esta ação?</p>
+        <div id="fixedScopeOptions" class="fixed-scope-options"></div>
+        <button id="fixedScopeCancel" type="button" class="btn-cancel">CANCELAR</button>
     </div>
 </div>
 

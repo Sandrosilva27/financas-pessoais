@@ -849,6 +849,76 @@ select {
 }
 
 .modal-overlay.active { display: flex; }
+.modal-overlay.modal-overlay-top { z-index: 1100; }
+
+.fixed-scope-box {
+    max-width: 400px;
+}
+
+.fixed-scope-options {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin-bottom: 6px;
+}
+
+.btn-scope-option {
+    width: 100%;
+    padding: 12px 14px;
+    border-radius: var(--radius-sm);
+    font-size: 0.86rem;
+    font-weight: 600;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    gap: 10px;
+    text-align: left;
+    transition: background var(--transition), border-color var(--transition), color var(--transition), transform var(--transition);
+}
+.btn-scope-option svg {
+    width: 17px;
+    height: 17px;
+    flex-shrink: 0;
+}
+.btn-scope-option:hover {
+    transform: translateY(-1px);
+}
+.btn-scope-option.scope-primary {
+    background: rgba(6, 182, 212, 0.16);
+    border: 1px solid rgba(6, 182, 212, 0.5);
+    color: var(--text-main);
+}
+.btn-scope-option.scope-primary:hover {
+    background: var(--accent);
+    color: white;
+}
+.btn-scope-option.scope-secondary {
+    background: rgba(51, 65, 85, 0.45);
+    border: 1px solid var(--card-border);
+    color: var(--text-main);
+}
+.btn-scope-option.scope-secondary:hover {
+    background: var(--card-border);
+}
+.btn-scope-option.scope-warning {
+    background: rgba(245, 158, 11, 0.15);
+    border: 1px solid rgba(245, 158, 11, 0.5);
+    color: #fde68a;
+}
+.btn-scope-option.scope-warning:hover {
+    background: var(--warning);
+    color: #111827;
+}
+.btn-scope-option.scope-danger {
+    background: rgba(239, 68, 68, 0.14);
+    border: 1px solid rgba(239, 68, 68, 0.5);
+    color: #fca5a5;
+}
+.btn-scope-option.scope-danger:hover {
+    background: var(--danger);
+    color: white;
+}
 
 .modal-box {
     background: rgba(30, 41, 59, 0.65);
