@@ -994,7 +994,10 @@ select {
         margin: 18px auto 0;
         gap: 10px;
     }
-    .header h2 { font-size: 1.1rem; }
+    .header { gap: 8px; flex-wrap: wrap; }
+    .header h2 { font-size: 1.05rem; }
+    .header-actions { gap: 6px; }
+    .header-actions .switch { display: none; }
     .form-grid { grid-template-columns: 1fr; }
     .form-grid .full-width { grid-column: span 1; }
     .toast { max-width: calc(100vw - 40px); }
@@ -1284,6 +1287,25 @@ body.hide-values .chart-legend {
     background: var(--accent);
     color: white;
     border-color: var(--accent);
+}
+
+.btn-push-status.push-on {
+    background: rgba(16, 185, 129, 0.18);
+    border-color: rgba(16, 185, 129, 0.55);
+    color: var(--success);
+}
+.btn-push-status.push-on:hover {
+    background: var(--success);
+    color: white;
+}
+.btn-push-status.push-off {
+    background: rgba(245, 158, 11, 0.14);
+    border-color: rgba(245, 158, 11, 0.5);
+    color: var(--warning);
+}
+.btn-push-status.push-off:hover {
+    background: var(--warning);
+    color: #111827;
 }
 
 /* --- Extra Income Item Actions --- */

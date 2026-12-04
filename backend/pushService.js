@@ -19,7 +19,12 @@ export const enviarNotificacao = async (subscription, payload) => {
         return { success: false, error: 'vapid_not_configured' };
     }
     try {
-        await webpush.sendNotification(subscription, JSON.stringify(payload));
+        // urgency: 'high' e TTL de 24h são essenciais para acordar aparelhos Android (Doze Mode)
+        // e iPhones (PWA na Tela de Início) mesmo com a tela bloqueada.
+        await webpush.sendNotification(subscription, JSON.stringify(payload), {
+            TTL: 86400,
+            urgency: 'high'
+        });
         return { success: true };
     } catch (error) {
         // Não logar error.body para evitar vazamento de endpoints/chaves de push

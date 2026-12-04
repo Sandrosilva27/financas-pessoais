@@ -33,6 +33,30 @@ service cloud.firestore {
         && (!('lgpdConsentAt' in request.resource.data) || isValidString(request.resource.data.lgpdConsentAt, 64));
       allow delete: if isOwner(userId);
 
+      // Assinaturas Web Push por dispositivo (permite PC + Celular simultâneos por usuário)
+      match /pushSubscriptions/{subId} {
+        allow read: if isOwner(userId);
+        allow create, update: if isOwner(userId)
+          && isValidString(subId, 128)
+          && request.resource.data.keys().hasOnly([
+            'endpoint', 'subscription', 'platform', 'userAgent',
+            'createdAt', 'updatedAt', 'lgpdConsentAt'
+          ])
+          && isValidString(request.resource.data.endpoint, 2048)
+          && isValidString(request.resource.data.subscription, 4096)
+          && (!('platform' in request.resource.data) || isValidString(request.resource.data.platform, 80))
+          && (!('userAgent' in request.resource.data) || isValidString(request.resource.data.userAgent, 300))
+          && (!('createdAt' in request.resource.data) || isValidString(request.resource.data.createdAt, 64))
+          && (!('updatedAt' in request.resource.data) || isValidString(request.resource.data.updatedAt, 64))
+          && (!('lgpdConsentAt' in request.resource.data) || isValidString(request.resource.data.lgpdConsentAt, 64));
+        allow delete: if isOwner(userId);
+      }
+
+      // Registro diário de entregas Push gerenciado pelo backend (leitura/exclusão pelo titular para LGPD)
+      match /pushDeliveryLog/{logId} {
+        allow read, delete: if isOwner(userId);
+      }
+
       // Despesas (bills)
       match /bills/{billId} {
         allow read: if isOwner(userId);

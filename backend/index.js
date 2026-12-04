@@ -22,25 +22,85 @@ if (fs.existsSync(serviceAccountPath)) {
 
 const db = getFirestore();
 
-// ── Utilitário de Data (Fuso de Brasília: UTC-3) ────────────────────────────
-// O servidor no Render roda em UTC. Esta função garante que a data usada
-// na busca das contas sempre corresponda ao horário de Brasília, não do servidor.
+// ── Utilitários ─────────────────────────────────────────────────────────────
+// O servidor no Render roda em UTC. Usando getUTCDate/setUTCDate após subtrair 3h,
+// a data corresponde sempre ao horário de Brasília (UTC-3), tanto no Render quanto localmente.
 const getDateBRT = (offsetDays = 0) => {
     const agora = new Date();
-    // Subtrai 3h para converter UTC → BRT (Brasília)
     const brt = new Date(agora.getTime() - 3 * 60 * 60 * 1000);
-    brt.setDate(brt.getDate() + offsetDays);
+    brt.setUTCDate(brt.getUTCDate() + offsetDays);
     return brt.toISOString().split('T')[0]; // Formato: YYYY-MM-DD
 };
 
+const formatarMoeda = (valor) => {
+    const num = Number(valor) || 0;
+    return 'R$ ' + num.toLocaleString('pt-BR', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+};
+
+const hashCurto = (texto) =>
+    crypto.createHash('sha256').update(String(texto || '')).digest('hex').slice(0, 16);
+
+const parseSubscriptionSegura = (raw) => {
+    try {
+        const sub = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        if (sub && typeof sub === 'object' && typeof sub.endpoint === 'string' && sub.endpoint.startsWith('https://')) {
+            return sub;
+        }
+    } catch {
+        // Ignora JSON inválido
+    }
+    return null;
+};
+
+// Carrega todos os dispositivos inscritos daquele usuário específico (PC + Celular + Legado)
+const carregarDispositivosDoUsuario = async (userRef) => {
+    const [userDoc, subsSnapshot] = await Promise.all([
+        userRef.get(),
+        userRef.collection('pushSubscriptions').get()
+    ]);
+
+    const dispositivosPorEndpoint = new Map();
+
+    for (const subDoc of subsSnapshot.docs) {
+        const data = subDoc.data();
+        const sub = parseSubscriptionSegura(data.subscription);
+        if (sub) {
+            dispositivosPorEndpoint.set(sub.endpoint, {
+                sub,
+                platform: data.platform || 'dispositivo',
+                removerExpirado: () => subDoc.ref.delete()
+            });
+        }
+    }
+
+    // Compatibilidade retroativa com o campo único legado em users/{userId}.pushSubscription
+    if (userDoc.exists) {
+        const userData = userDoc.data() || {};
+        if (userData.pushSubscription) {
+            const legacySub = parseSubscriptionSegura(userData.pushSubscription);
+            if (legacySub && !dispositivosPorEndpoint.has(legacySub.endpoint)) {
+                dispositivosPorEndpoint.set(legacySub.endpoint, {
+                    sub: legacySub,
+                    platform: 'legado',
+                    removerExpirado: () => userRef.update({ pushSubscription: FieldValue.delete() })
+                });
+            }
+        }
+    }
+
+    return Array.from(dispositivosPorEndpoint.values());
+};
+
 // ── Rotina Principal de Verificação ─────────────────────────────────────────
-const verificarContas = async () => {
+const verificarContas = async ({ forcarReenvio = false } = {}) => {
+    const hojeBRT = getDateBRT(0);
+
     console.log('\n========================================');
-    console.log('[VERIFICAR] Iniciando rotina de verificação...');
+    console.log(`[VERIFICAR] Iniciando rotina de verificação... (forçar=${forcarReenvio})`);
     console.log(`[VERIFICAR] Horário atual (UTC): ${new Date().toISOString()}`);
 
     const datasAlvo = [
-        { data: getDateBRT(0), texto: 'vence HOJE' },
+        { data: hojeBRT, texto: 'vence HOJE' },
         { data: getDateBRT(1), texto: 'vence AMANHÃ' },
         { data: getDateBRT(2), texto: 'vence em 2 dias' }
     ];
@@ -49,6 +109,11 @@ const verificarContas = async () => {
 
     let totalEncontradas = 0;
     let totalNotificadas = 0;
+    let totalJaEnviadasHoje = 0;
+
+    // Agrupa contas pendentes estritamente por userId para isolamento total entre usuários
+    // e para ler os dispositivos de cada usuário apenas uma vez por execução.
+    const contasPorUsuario = new Map();
 
     for (const alvo of datasAlvo) {
         let contasSnapshot;
@@ -67,78 +132,112 @@ const verificarContas = async () => {
         console.log(`\n[${alvo.texto.toUpperCase()}] ${qtd} conta(s) encontrada(s) para ${alvo.data}`);
 
         for (const doc of contasSnapshot.docs) {
-            const conta = doc.data();
-            const { category, value, name } = conta;
-            const descricaoConta = `${category || 'Conta'} - R$ ${value}${name ? ` (${name})` : ''}`;
+            // Valida hierarquia exata: users/{userId}/bills/{billId}
+            const billsCol = doc.ref.parent;
+            const userRef = billsCol ? billsCol.parent : null;
+            const usersCol = userRef ? userRef.parent : null;
 
-            // Sobe na hierarquia: bills → usuário
-            const userRef = doc.ref.parent.parent;
-            if (!userRef) {
-                console.warn(`  ↳ [AVISO] Conta sem referência de usuário: ${doc.id}`);
+            if (!userRef || !usersCol || billsCol.id !== 'bills' || usersCol.id !== 'users') {
+                console.warn(`  ↳ [AVISO] Caminho inesperado ignorado para documento ${doc.id}`);
                 continue;
             }
 
             const userId = userRef.id;
+            if (!contasPorUsuario.has(userId)) {
+                contasPorUsuario.set(userId, { userRef, itens: [] });
+            }
+            contasPorUsuario.get(userId).itens.push({
+                billId: doc.id,
+                conta: doc.data(),
+                alvo
+            });
+        }
+    }
 
-            let userDoc;
+    // Processa usuário por usuário de maneira completamente isolada
+    for (const [userId, { userRef, itens }] of contasPorUsuario.entries()) {
+        const userPrefix = userId.slice(0, 6);
+        let dispositivos;
+        try {
+            dispositivos = await carregarDispositivosDoUsuario(userRef);
+        } catch (err) {
+            console.error(`  ↳ [ERRO] Falha ao carregar dispositivos do usuário ${userPrefix}...:`, err.message);
+            continue;
+        }
+
+        if (dispositivos.length === 0) {
+            console.log(`  ↳ Usuário ${userPrefix}... sem dispositivos Push inscritos — pulando.`);
+            continue;
+        }
+
+        // Controle diário para não repetir a mesma notificação caso o cron rode mais de uma vez no dia
+        const logRef = userRef.collection('pushDeliveryLog').doc(hojeBRT);
+        let enviadosHoje = {};
+        if (!forcarReenvio) {
             try {
-                userDoc = await userRef.get();
-            } catch (userError) {
-                console.error(`  ↳ [ERRO] Falha ao buscar usuário ${userId}:`, userError.message);
-                continue;
-            }
-
-            if (!userDoc.exists) {
-                console.warn(`  ↳ [AVISO] Usuário ${userId} não encontrado no Firestore.`);
-                continue;
-            }
-
-            const userData = userDoc.data();
-
-            if (!userData.pushSubscription) {
-                console.log(`  ↳ Usuário ${userId} sem pushSubscription — pulando.`);
-                continue;
-            }
-
-            // Garante que a subscription é um objeto válido
-            let sub;
-            try {
-                sub = typeof userData.pushSubscription === 'string'
-                    ? JSON.parse(userData.pushSubscription)
-                    : userData.pushSubscription;
+                const logDoc = await logRef.get();
+                if (logDoc.exists && logDoc.data().sent && typeof logDoc.data().sent === 'object') {
+                    enviadosHoje = { ...logDoc.data().sent };
+                }
             } catch {
-                console.warn(`  ↳ [AVISO] pushSubscription inválida para usuário ${userId.slice(0, 6)}... — pulando.`);
-                continue;
+                enviadosHoje = {};
             }
+        }
 
-            if (!sub || typeof sub !== 'object' || !sub.endpoint) {
-                console.warn(`  ↳ [AVISO] pushSubscription incompleta para usuário ${userId.slice(0, 6)}... — pulando.`);
-                continue;
-            }
+        let gravarLog = false;
+
+        for (const { billId, conta, alvo } of itens) {
+            const { category, value, name } = conta;
+            const valorFormatado = formatarMoeda(value);
+            const descricaoConta = `${category || 'Conta'} - ${valorFormatado}${name ? ` (${name})` : ''}`;
 
             const payload = {
-                title: alvo.texto === 'vence HOJE' ? '🚨 Vence HOJE!' : '📅 Lembrete de Vencimento',
-                body: `${descricaoConta} ${alvo.texto}!`
+                title: alvo.texto === 'vence HOJE' ? '🚨 Conta vence HOJE!' : '📅 Lembrete de Vencimento',
+                body: `${descricaoConta} ${alvo.texto}!`,
+                tag: `bill-${billId}-${alvo.data}`,
+                url: '/'
             };
 
-            // LGPD: não registrar valores, descrições ou categorias financeiras em logs
-            console.log(`  ↳ Enviando lembrete (${alvo.texto}) para usuário ${userId.slice(0, 6)}...`);
-
-            const resultado = await enviarNotificacao(sub, payload);
-
-            if (resultado.success) {
-                totalNotificadas++;
-                console.log(`  ↳ ✓ Notificação enviada com sucesso!`);
-            } else if (resultado.error === 'gone') {
-                console.log(`  ↳ Subscription expirada. Removendo do usuário ${userId.slice(0, 6)}...`);
-                try {
-                    await userRef.update({ pushSubscription: FieldValue.delete() });
-                    console.log(`  ↳ ✓ Subscription removida.`);
-                } catch (deleteError) {
-                    console.error(`  ↳ [ERRO] Falha ao remover subscription:`, deleteError.message);
+            for (const disp of dispositivos) {
+                const chaveEntrega = `${billId}_${alvo.data}_${hashCurto(disp.sub.endpoint)}`;
+                if (!forcarReenvio && enviadosHoje[chaveEntrega]) {
+                    totalJaEnviadasHoje++;
+                    continue;
                 }
-            } else {
-                console.error(`  ↳ ✗ Falha ao enviar notificação (código: ${resultado.error}).`);
+
+                // LGPD: não registrar valores, descrições ou categorias financeiras em logs
+                console.log(`  ↳ Enviando lembrete (${alvo.texto}) para usuário ${userPrefix}... [${disp.platform}]`);
+
+                const resultado = await enviarNotificacao(disp.sub, payload);
+
+                if (resultado.success) {
+                    totalNotificadas++;
+                    enviadosHoje[chaveEntrega] = true;
+                    gravarLog = true;
+                    console.log(`  ↳ ✓ Notificação entregue (${disp.platform})!`);
+                } else if (resultado.error === 'gone') {
+                    console.log(`  ↳ Assinatura expirada (${disp.platform}). Removendo do usuário ${userPrefix}...`);
+                    try {
+                        await disp.removerExpirado();
+                        console.log(`  ↳ ✓ Assinatura expirada removida.`);
+                    } catch (deleteError) {
+                        console.error(`  ↳ [ERRO] Falha ao remover assinatura:`, deleteError.message);
+                    }
+                } else {
+                    console.error(`  ↳ ✗ Falha ao enviar notificação para ${disp.platform} (código: ${resultado.error}).`);
+                }
+            }
+        }
+
+        if (gravarLog) {
+            try {
+                await logRef.set({
+                    date: hojeBRT,
+                    updatedAt: new Date().toISOString(),
+                    sent: enviadosHoje
+                }, { merge: true });
+            } catch (logErr) {
+                console.warn(`  ↳ [AVISO] Não foi possível salvar log diário para ${userPrefix}...:`, logErr.message);
             }
         }
     }
@@ -146,12 +245,16 @@ const verificarContas = async () => {
     const resumo = {
         totalEncontradas,
         totalNotificadas,
+        totalJaEnviadasHoje,
+        usuariosComPendencias: contasPorUsuario.size,
         horario: new Date().toISOString()
     };
 
     console.log('\n[VERIFICAR] ─── RESUMO ───────────────────────');
-    console.log(`  Contas encontradas : ${totalEncontradas}`);
-    console.log(`  Notificações enviadas: ${totalNotificadas}`);
+    console.log(`  Contas encontradas       : ${totalEncontradas}`);
+    console.log(`  Usuários com pendências  : ${contasPorUsuario.size}`);
+    console.log(`  Notificações enviadas    : ${totalNotificadas}`);
+    console.log(`  Já entregues hoje (pulo) : ${totalJaEnviadasHoje}`);
     console.log('========================================\n');
 
     return resumo;
@@ -202,14 +305,14 @@ const SECURITY_HEADERS = {
 http.createServer(async (req, res) => {
     const url = new URL(req.url, `http://localhost:${PORT}`);
 
-    // ── GET / → health check para o Render saber que está vivo
-    if (url.pathname === '/' && req.method === 'GET') {
+    // ── GET / → health check para o Render saber que está vivo (acessado a cada 10 min)
+    if (url.pathname === '/' && (req.method === 'GET' || req.method === 'HEAD')) {
         res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
         res.end('Robô de Notificações Financeiras está ONLINE!\n');
         return;
     }
 
-    // ── GET ou POST /verificar-contas → disparado pelo cron-job.org
+    // ── GET ou POST /verificar-contas → disparado pelo cron-job.org 1x por dia
     if (url.pathname === '/verificar-contas' && (req.method === 'GET' || req.method === 'POST')) {
         // Fail-closed: bloqueia se CRON_SECRET não estiver configurado
         if (!SECRET_TOKEN) {
@@ -233,8 +336,9 @@ http.createServer(async (req, res) => {
             console.warn('[SEGURANÇA] Token enviado via query string. Prefira o header "Authorization: Bearer <CRON_SECRET>" ou "X-Cron-Secret".');
         }
 
+        const forcarReenvio = url.searchParams.get('force') === '1';
         const agoraMs = Date.now();
-        if (verificacaoEmAndamento || (agoraMs - ultimaExecucaoMs) < MIN_INTERVAL_MS) {
+        if (verificacaoEmAndamento || (!forcarReenvio && (agoraMs - ultimaExecucaoMs) < MIN_INTERVAL_MS)) {
             res.writeHead(429, { ...SECURITY_HEADERS, 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'Verificação já em andamento ou executada recentemente.' }));
             return;
@@ -243,13 +347,12 @@ http.createServer(async (req, res) => {
         verificacaoEmAndamento = true;
         ultimaExecucaoMs = agoraMs;
 
-        // Responde imediatamente para o cron-job.org registrar 200 OK
-        // e executa a verificação em seguida (sem bloquear a resposta HTTP)
+        // Responde imediatamente para o cron-job.org registrar 200 OK sem risco de timeout
         res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ status: 'ok', mensagem: 'Verificação de contas iniciada.' }));
+        res.end(JSON.stringify({ status: 'ok', mensagem: 'Verificação de contas iniciada.', forcarReenvio }));
 
-        // Executa a rotina de verificação
-        verificarContas()
+        // Executa a rotina de verificação em background
+        verificarContas({ forcarReenvio })
             .catch(err => {
                 console.error('[VERIFICAR] Erro não tratado na rotina:', err.message);
             })

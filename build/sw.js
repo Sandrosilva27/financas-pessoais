@@ -1,12 +1,25 @@
-const CACHE_NAME = 'financas-static-v1.7';
+const CACHE_NAME = 'financas-static-v1.8';
+const VAPID_PUBLIC_KEY = 'BJ1sWtHHRQdhp7CxYcy6C-k8Kbzsz6rhXMJyUF_E20cA3qD-Rb51xAwNPdIJ0T_Fad3_eDgpriRhAZsA7vWPplg';
+
 const STATIC_ASSETS = [
     '/',
     '/index.html',
-    '/styles.css?v=1.5',
-    '/app.js?v=1.6',
+    '/styles.css?v=1.7',
+    '/app.js?v=1.7',
     '/manifest.json',
     '/logo.png'
 ];
+
+function urlB64ToUint8Array(base64String) {
+    const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
+    const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+    const rawData = atob(base64);
+    const outputArray = new Uint8Array(rawData.length);
+    for (let i = 0; i < rawData.length; ++i) {
+        outputArray[i] = rawData.charCodeAt(i);
+    }
+    return outputArray;
+}
 
 self.addEventListener('install', (event) => {
     event.waitUntil(
@@ -31,8 +44,11 @@ self.addEventListener('fetch', (event) => {
     if (req.method !== 'GET') return;
 
     const url = new URL(req.url);
-    // Cache apenas arquivos estáticos da mesma origem (nunca intercepta APIs do Firebase/Google)
+    // Cache apenas arquivos estáticos essenciais da mesma origem.
+    // Ignora /frames/ para não estourar a cota de Cache Storage em PWAs mobile (iOS/Android),
+    // o que poderia fazer o sistema operacional remover o Service Worker e desativar o Push.
     if (url.origin !== self.location.origin) return;
+    if (url.pathname.startsWith('/frames/')) return;
 
     event.respondWith(
         fetch(req)
@@ -47,44 +63,69 @@ self.addEventListener('fetch', (event) => {
     );
 });
 
-self.addEventListener('push', function(event) {
+self.addEventListener('push', (event) => {
     let data = {};
     if (event.data) {
         try {
             data = event.data.json();
-        } catch (e) {
-            data = { title: 'Nova Notificação', body: event.data.text() };
+        } catch {
+            data = { title: 'Lembrete de Vencimento', body: event.data.text() };
         }
     }
 
     const title = data.title || 'Lembrete de Vencimento';
+    const targetUrl = data.url || '/';
     const options = {
         body: data.body || 'Você tem uma conta vencendo em breve.',
         icon: '/logo.png',
         badge: '/logo.png',
+        tag: data.tag || `financas-push-${Date.now()}`,
+        renotify: true,
+        vibrate: [200, 100, 200],
+        requireInteraction: false,
         data: {
-            url: self.registration.scope
+            url: targetUrl
         }
     };
 
     event.waitUntil(self.registration.showNotification(title, options));
 });
 
-self.addEventListener('notificationclick', function(event) {
+self.addEventListener('notificationclick', (event) => {
     event.notification.close();
 
-    // Abre a aba do aplicativo ou foca nela se já estiver aberta
+    const relativeUrl = (event.notification && event.notification.data && event.notification.data.url) || '/';
+    const targetUrl = new URL(relativeUrl, self.location.origin).href;
+
     event.waitUntil(
-        clients.matchAll({ type: 'window', includeUncontrolled: true }).then(function(clientList) {
-            for (let i = 0; i < clientList.length; i++) {
-                let client = clientList[i];
-                if (client.url.includes(self.registration.scope) && 'focus' in client) {
+        clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+            for (const client of clientList) {
+                if (client.url.startsWith(self.location.origin) && 'focus' in client) {
                     return client.focus();
                 }
             }
             if (clients.openWindow) {
-                return clients.openWindow('/');
+                return clients.openWindow(targetUrl);
             }
         })
+    );
+});
+
+// Renovação automática caso o sistema operacional do celular rotacione o token de Push em background
+self.addEventListener('pushsubscriptionchange', (event) => {
+    event.waitUntil(
+        self.registration.pushManager.subscribe({
+            userVisibleOnly: true,
+            applicationServerKey: urlB64ToUint8Array(VAPID_PUBLIC_KEY)
+        }).then((newSub) => {
+            return clients.matchAll({ type: 'window', includeUncontrolled: true }).then((clientList) => {
+                clientList.forEach((client) => {
+                    client.postMessage({
+                        type: 'PUSH_SUBSCRIPTION_CHANGED',
+                        subscription: newSub ? newSub.toJSON() : null
+                    });
+                });
+            });
+        }).catch(() => {})
     );
 });

@@ -27,15 +27,6 @@
         // Ignora se múltiplas abas sem suporte ou navegação privada
     });
 
-    let messaging = null;
-    try {
-        if (firebase.messaging && firebase.messaging.isSupported && firebase.messaging.isSupported()) {
-            messaging = firebase.messaging();
-        }
-    } catch {
-        messaging = null;
-    }
-
     // ---- Application State ----
     const state = {
         userId: null,
@@ -51,6 +42,7 @@
         renderFrameId: null,
         showExpenseForm: false,
         fixedBillsSyncPromise: null,
+        devicePushActive: false,
         currentMonth: getCurrentMonthKey()
     };
 
@@ -315,13 +307,16 @@
     }
 
     // ==========================================
-    //  NOTIFICATIONS
+    //  NOTIFICATIONS (MULTI-DEVICE & MOBILE PWA)
     // ==========================================
 
+    const VAPID_PUBLIC_KEY = 'BJ1sWtHHRQdhp7CxYcy6C-k8Kbzsz6rhXMJyUF_E20cA3qD-Rb51xAwNPdIJ0T_Fad3_eDgpriRhAZsA7vWPplg';
+    const PUSH_OPTOUT_PREFIX = 'financas_push_optout_';
+
     function urlB64ToUint8Array(base64String) {
-        const padding = '='.repeat((4 - base64String.length % 4) % 4);
+        const padding = '='.repeat((4 - (base64String.length % 4)) % 4);
         const base64 = (base64String + padding)
-            .replace(/\-/g, '+')
+            .replace(/-/g, '+')
             .replace(/_/g, '/');
         const rawData = window.atob(base64);
         const outputArray = new Uint8Array(rawData.length);
@@ -331,56 +326,282 @@
         return outputArray;
     }
 
-    async function setupNotifications() {
+    function isIOSDevice() {
+        const ua = navigator.userAgent || '';
+        return /iPad|iPhone|iPod/.test(ua) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    }
+
+    function isStandalonePWA() {
+        return Boolean(
+            (window.matchMedia && window.matchMedia('(display-mode: standalone)').matches) ||
+            window.navigator.standalone === true
+        );
+    }
+
+    function detectPlatformLabel() {
+        const ua = navigator.userAgent || '';
+        const mode = isStandalonePWA() ? 'PWA' : 'Browser';
+        if (isIOSDevice()) return `iOS ${mode}`;
+        if (/Android/i.test(ua)) return `Android ${mode}`;
+        if (/Mobile/i.test(ua)) return `Mobile ${mode}`;
+        return `Desktop ${mode}`;
+    }
+
+    function isPushOptedOutLocally(uid) {
+        if (!uid) return false;
         try {
-            if (!('serviceWorker' in navigator) || !('PushManager' in window)) {
-                return;
-            }
-
-            const permission = await Notification.requestPermission();
-            if (permission !== 'granted') return;
-
-            const swRegistration = await navigator.serviceWorker.register('/sw.js');
-            
-            let subscription = await swRegistration.pushManager.getSubscription();
-            if (!subscription) {
-                const vapidPublicKey = 'BJ1sWtHHRQdhp7CxYcy6C-k8Kbzsz6rhXMJyUF_E20cA3qD-Rb51xAwNPdIJ0T_Fad3_eDgpriRhAZsA7vWPplg';
-                const convertedVapidKey = urlB64ToUint8Array(vapidPublicKey);
-                
-                subscription = await swRegistration.pushManager.subscribe({
-                    userVisibleOnly: true,
-                    applicationServerKey: convertedVapidKey
-                });
-            }
-
-            await getUserRef().set({
-                pushSubscription: JSON.stringify(subscription),
-                pushEnabled: true,
-                lgpdConsentAt: new Date().toISOString()
-            }, { merge: true });
-            showToast('Notificações Push ativadas!', 'success');
-            return true;
-        } catch (err) {
-            console.warn('Erro ao configurar notificações Push:', err.message);
-            showToast('Não foi possível ativar as notificações.', 'error');
+            return localStorage.getItem(`${PUSH_OPTOUT_PREFIX}${uid}`) === '1';
+        } catch {
             return false;
         }
     }
 
-    async function disableNotifications() {
+    function setPushOptOutLocally(uid, optedOut) {
+        if (!uid) return;
         try {
+            if (optedOut) {
+                localStorage.setItem(`${PUSH_OPTOUT_PREFIX}${uid}`, '1');
+            } else {
+                localStorage.removeItem(`${PUSH_OPTOUT_PREFIX}${uid}`);
+            }
+        } catch {
+            // Ignora indisponibilidade de localStorage
+        }
+    }
+
+    async function computeEndpointSubId(endpoint) {
+        const text = String(endpoint || '');
+        if (window.crypto && window.crypto.subtle && window.TextEncoder) {
+            const bytes = new TextEncoder().encode(text);
+            const digest = await window.crypto.subtle.digest('SHA-256', bytes);
+            return Array.from(new Uint8Array(digest))
+                .map((b) => b.toString(16).padStart(2, '0'))
+                .join('')
+                .slice(0, 40);
+        }
+        let h1 = 0xdeadbeef ^ text.length;
+        let h2 = 0x41c6ce57 ^ text.length;
+        for (let i = 0; i < text.length; i++) {
+            const ch = text.charCodeAt(i);
+            h1 = Math.imul(h1 ^ ch, 2654435761);
+            h2 = Math.imul(h2 ^ ch, 1597334677);
+        }
+        h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+        h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+        return `sub_${(h2 >>> 0).toString(16).padStart(8, '0')}${(h1 >>> 0).toString(16).padStart(8, '0')}`;
+    }
+
+    async function getActiveServiceWorkerRegistration() {
+        const reg = await navigator.serviceWorker.register('/sw.js');
+        reg.update().catch(() => {});
+        if (reg.active) return reg;
+        return await navigator.serviceWorker.ready;
+    }
+
+    async function saveDeviceSubscriptionToFirestore(uid, subscription, isNewConsent = false) {
+        if (!uid || !subscription || !subscription.endpoint) return null;
+        const subId = await computeEndpointSubId(subscription.endpoint);
+        const nowIso = new Date().toISOString();
+        const subRef = db.collection('users').doc(uid).collection('pushSubscriptions').doc(subId);
+
+        const payload = {
+            endpoint: String(subscription.endpoint).slice(0, 2048),
+            subscription: JSON.stringify(subscription),
+            platform: detectPlatformLabel(),
+            userAgent: String(navigator.userAgent || '').slice(0, 280),
+            updatedAt: nowIso
+        };
+
+        if (isNewConsent) {
+            payload.createdAt = nowIso;
+            payload.lgpdConsentAt = nowIso;
+        }
+
+        await subRef.set(payload, { merge: true });
+
+        const userPatch = { pushEnabled: true };
+        if (isNewConsent) {
+            userPatch.lgpdConsentAt = nowIso;
+        }
+        await db.collection('users').doc(uid).set(userPatch, { merge: true });
+        return subId;
+    }
+
+    async function removeDeviceSubscriptionFromFirestore(uid, endpoint) {
+        if (!uid || !endpoint) return;
+        const userRef = db.collection('users').doc(uid);
+        const subId = await computeEndpointSubId(endpoint);
+        await userRef.collection('pushSubscriptions').doc(subId).delete().catch(() => {});
+
+        // Se o campo legado pushSubscription pertencer a este mesmo aparelho, limpa também sem afetar outros aparelhos
+        try {
+            const userDoc = await userRef.get();
+            if (userDoc.exists && userDoc.data().pushSubscription) {
+                const legacy = JSON.parse(userDoc.data().pushSubscription);
+                if (legacy && legacy.endpoint === endpoint) {
+                    await userRef.update({ pushSubscription: firebase.firestore.FieldValue.delete() });
+                }
+            }
+        } catch {
+            // Ignora falha na limpeza do campo legado
+        }
+    }
+
+    function updatePushButtonsUI(active) {
+        state.devicePushActive = Boolean(active);
+
+        const label = $('pushStatusLabel');
+        if (label) {
+            label.textContent = active
+                ? 'Desativar Notificações neste Aparelho (Revogar)'
+                : 'Ativar Notificações neste Aparelho (Consentir)';
+        }
+
+        const testBtn = $('btnTestPush');
+        if (testBtn) {
+            testBtn.style.display = active ? 'flex' : 'none';
+        }
+
+        const headerBtn = $('btnPushHeader');
+        if (headerBtn) {
+            headerBtn.classList.toggle('push-on', active);
+            headerBtn.classList.toggle('push-off', !active);
+            headerBtn.innerHTML = active ? '<i data-lucide="bell-ring"></i>' : '<i data-lucide="bell-off"></i>';
+            headerBtn.title = active
+                ? 'Alertas ativos neste aparelho (clique para gerenciar)'
+                : 'Alertas desativados neste aparelho — toque para ativar!';
+            lucide.createIcons({ root: headerBtn });
+        }
+    }
+
+    async function isPushActiveOnThisDevice() {
+        if (!state.userId) return false;
+        if (!('Notification' in window) || !('serviceWorker' in navigator) || !('PushManager' in window)) {
+            return false;
+        }
+        if (Notification.permission !== 'granted') return false;
+
+        try {
+            const reg = await navigator.serviceWorker.getRegistration('/sw.js') || await navigator.serviceWorker.getRegistration();
+            if (!reg) return false;
+            const sub = await reg.pushManager.getSubscription();
+            if (!sub || !sub.endpoint) return false;
+
+            const subId = await computeEndpointSubId(sub.endpoint);
+            const subDoc = await getUserRef().collection('pushSubscriptions').doc(subId).get();
+            return Boolean(subDoc.exists);
+        } catch {
+            return false;
+        }
+    }
+
+    async function syncDevicePushSubscriptionSilently() {
+        if (!state.userId) {
+            updatePushButtonsUI(false);
+            return;
+        }
+        if (!('Notification' in window) || !('serviceWorker' in navigator) || !('PushManager' in window)) {
+            updatePushButtonsUI(false);
+            return;
+        }
+        if (Notification.permission !== 'granted' || isPushOptedOutLocally(state.userId)) {
+            const active = await isPushActiveOnThisDevice();
+            updatePushButtonsUI(active);
+            return;
+        }
+
+        try {
+            const currentUid = state.userId;
+            const swRegistration = await getActiveServiceWorkerRegistration();
+            let subscription = await swRegistration.pushManager.getSubscription();
+
+            if (!subscription) {
+                subscription = await swRegistration.pushManager.subscribe({
+                    userVisibleOnly: true,
+                    applicationServerKey: urlB64ToUint8Array(VAPID_PUBLIC_KEY)
+                });
+            }
+
+            if (state.userId === currentUid && subscription) {
+                await saveDeviceSubscriptionToFirestore(currentUid, subscription, false);
+                updatePushButtonsUI(true);
+            }
+        } catch (err) {
+            console.warn('Falha ao sincronizar Push silenciosamente:', err.message);
+            const active = await isPushActiveOnThisDevice();
+            updatePushButtonsUI(active);
+        }
+    }
+
+    async function syncPushStatusUI() {
+        const active = await isPushActiveOnThisDevice();
+        updatePushButtonsUI(active);
+    }
+
+    async function subscribeThisDeviceWithPermissionGranted() {
+        const swRegistration = await getActiveServiceWorkerRegistration();
+        let subscription = await swRegistration.pushManager.getSubscription();
+
+        if (!subscription) {
+            try {
+                subscription = await swRegistration.pushManager.subscribe({
+                    userVisibleOnly: true,
+                    applicationServerKey: urlB64ToUint8Array(VAPID_PUBLIC_KEY)
+                });
+            } catch (subErr) {
+                // Caso exista uma inscrição antiga corrompida ou com chave diferente, refaz do zero
+                const stale = await swRegistration.pushManager.getSubscription();
+                if (stale) await stale.unsubscribe().catch(() => {});
+                subscription = await swRegistration.pushManager.subscribe({
+                    userVisibleOnly: true,
+                    applicationServerKey: urlB64ToUint8Array(VAPID_PUBLIC_KEY)
+                });
+            }
+        }
+
+        setPushOptOutLocally(state.userId, false);
+        await saveDeviceSubscriptionToFirestore(state.userId, subscription, true);
+        updatePushButtonsUI(true);
+
+        // Exibe uma notificação imediata no aparelho para confirmar que o PWA está autorizado pelo sistema
+        try {
+            await swRegistration.showNotification('🔔 Alertas Ativados!', {
+                body: 'Este aparelho agora receberá lembretes de contas a vencer.',
+                icon: '/logo.png',
+                badge: '/logo.png',
+                tag: 'financas-push-activated',
+                vibrate: [150, 80, 150],
+                data: { url: '/' }
+            });
+        } catch {
+            // Ignora se o SO silenciar notificações com o app em primeiro plano
+        }
+
+        showToast('Notificações ativadas neste aparelho!', 'success');
+        return true;
+    }
+
+    async function disableNotificationsOnThisDevice() {
+        try {
+            let endpoint = null;
             if ('serviceWorker' in navigator) {
-                const reg = await navigator.serviceWorker.getRegistration('/sw.js');
+                const reg = await navigator.serviceWorker.getRegistration('/sw.js') || await navigator.serviceWorker.getRegistration();
                 const sub = reg ? await reg.pushManager.getSubscription() : null;
-                if (sub) await sub.unsubscribe();
+                if (sub) {
+                    endpoint = sub.endpoint;
+                    await sub.unsubscribe().catch(() => {});
+                }
             }
+
             if (state.userId) {
-                await getUserRef().set({
-                    pushSubscription: firebase.firestore.FieldValue.delete(),
-                    pushEnabled: false
-                }, { merge: true });
+                setPushOptOutLocally(state.userId, true);
+                if (endpoint) {
+                    await removeDeviceSubscriptionFromFirestore(state.userId, endpoint);
+                }
             }
-            showToast('Notificações Push desativadas e assinatura removida.', 'info');
+
+            updatePushButtonsUI(false);
+            showToast('Notificações desativadas neste aparelho.', 'info');
             return true;
         } catch (err) {
             console.warn('Erro ao desativar notificações Push:', err.message);
@@ -389,40 +610,78 @@
         }
     }
 
-    async function isPushActiveForUser() {
-        if (!state.userId) return false;
+    async function togglePushConsent() {
+        if (!state.userId) return;
+
+        if (isIOSDevice() && !isStandalonePWA()) {
+            showToast('No iPhone/iPad, toque em Compartilhar > "Adicionar à Tela de Início" e abra pelo atalho para ativar notificações.', 'warning');
+            return;
+        }
+
+        if (!('Notification' in window) || !('serviceWorker' in navigator) || !('PushManager' in window)) {
+            showToast('Seu navegador atual não suporta notificações Push. Instale/abra pelo atalho no Chrome ou Safari.', 'warning');
+            return;
+        }
+
+        // Se está desativado neste aparelho, solicita permissão IMEDIATAMENTE no clique do usuário
+        // (sem await de rede antes, preservando o user-gesture exigido pelo iOS e Android)
+        if (!state.devicePushActive) {
+            let permission = Notification.permission;
+            if (permission === 'default') {
+                permission = await Notification.requestPermission();
+            }
+
+            if (permission !== 'granted') {
+                showToast('Permissão bloqueada no aparelho. Libere as notificações nas configurações do app/navegador.', 'warning');
+                updatePushButtonsUI(false);
+                return;
+            }
+
+            showLoading();
+            try {
+                await subscribeThisDeviceWithPermissionGranted();
+            } catch (err) {
+                console.warn('Erro ao ativar notificações Push:', err.message);
+                showToast('Não foi possível concluir a ativação das notificações.', 'error');
+            } finally {
+                hideLoading();
+            }
+            return;
+        }
+
+        // Se já está ativo neste aparelho, confirma antes de revogar
+        const confirmDisable = await showConfirm('Deseja desativar os alertas de vencimento neste aparelho? Seus outros dispositivos conectados continuarão recebendo normalmente.');
+        if (!confirmDisable) return;
+
+        showLoading();
         try {
-            const doc = await getUserRef().get();
-            return Boolean(doc.exists && doc.data().pushSubscription);
-        } catch {
-            return false;
+            await disableNotificationsOnThisDevice();
+        } finally {
+            hideLoading();
         }
     }
 
-    async function syncPushStatusUI() {
-        const label = $('pushStatusLabel');
-        if (!label) return;
-        const active = await isPushActiveForUser();
-        label.textContent = active ? 'Desativar Notificações Push (Revogar)' : 'Ativar Notificações Push (Consentir)';
-    }
-
-    async function togglePushConsent() {
-        if (!state.userId) return;
-        showLoading();
+    async function sendLocalTestNotification() {
+        if (!('serviceWorker' in navigator) || !('Notification' in window)) return;
+        if (Notification.permission !== 'granted') {
+            showToast('Ative as notificações neste aparelho primeiro.', 'warning');
+            return;
+        }
         try {
-            const active = await isPushActiveForUser();
-            if (active) {
-                await disableNotifications();
-            } else {
-                if (!('Notification' in window) || !('serviceWorker' in navigator) || !('PushManager' in window)) {
-                    showToast('Seu navegador não suporta notificações Push.', 'warning');
-                    return;
-                }
-                await setupNotifications();
-            }
-            await syncPushStatusUI();
-        } finally {
-            hideLoading();
+            const reg = await getActiveServiceWorkerRegistration();
+            await reg.showNotification('✅ Teste de Notificação', {
+                body: 'Tudo certo! Seu aparelho está recebendo alertas do Controle Financeiro.',
+                icon: '/logo.png',
+                badge: '/logo.png',
+                tag: `financas-test-${Date.now()}`,
+                renotify: true,
+                vibrate: [200, 100, 200],
+                data: { url: '/' }
+            });
+            showToast('Notificação de teste enviada para o aparelho!', 'success');
+        } catch (err) {
+            console.warn('Erro no teste de notificação:', err.message);
+            showToast('Não foi possível exibir a notificação de teste.', 'error');
         }
     }
 
@@ -442,12 +701,13 @@
         if (!state.userId) return;
         showLoading();
         try {
-            const [userDoc, profileDoc, billsSnap, incomeSnap, extrasSnap] = await Promise.all([
+            const [userDoc, profileDoc, billsSnap, incomeSnap, extrasSnap, pushSubsSnap] = await Promise.all([
                 getUserRef().get(),
                 getUserRef().collection('settings').doc('profile').get(),
                 getBillsCollection().get(),
                 getUserRef().collection('income').get(),
-                getUserRef().collection('extras').get()
+                getUserRef().collection('extras').get(),
+                getUserRef().collection('pushSubscriptions').get()
             ]);
 
             const exportPayload = {
@@ -456,7 +716,12 @@
                 account: {
                     email: auth.currentUser ? auth.currentUser.email : null,
                     appTitle: profileDoc.exists ? (profileDoc.data().appTitle || null) : null,
-                    pushEnabled: Boolean(userDoc.exists && userDoc.data().pushSubscription),
+                    pushEnabled: pushSubsSnap.size > 0 || Boolean(userDoc.exists && userDoc.data().pushSubscription),
+                    registeredPushDevices: pushSubsSnap.docs.map(d => ({
+                        id: d.id,
+                        platform: d.data().platform || null,
+                        updatedAt: d.data().updatedAt || null
+                    })),
                     lgpdConsentAt: userDoc.exists ? (userDoc.data().lgpdConsentAt || null) : null
                 },
                 income: incomeSnap.docs.map(d => ({ month: d.id, ...d.data() })),
@@ -493,18 +758,20 @@
 
     async function deleteAllUserData() {
         if (!state.userId) return;
-        const firstConfirm = await showConfirm('Tem certeza que deseja apagar TODAS as suas rendas, despesas, configurações e assinatura de notificações? Esta ação é irreversível.');
+        const firstConfirm = await showConfirm('Tem certeza que deseja apagar TODAS as suas rendas, despesas, configurações e assinaturas de notificações? Esta ação é irreversível.');
         if (!firstConfirm) return;
         const secondConfirm = await showConfirm('Confirmação final (LGPD Art. 18): deseja realmente eliminar todos os seus dados armazenados agora?');
         if (!secondConfirm) return;
 
         showLoading();
         try {
-            await disableNotifications();
+            await disableNotificationsOnThisDevice();
             await deleteCollectionInBatches(getBillsCollection());
             await deleteCollectionInBatches(getUserRef().collection('income'));
             await deleteCollectionInBatches(getUserRef().collection('extras'));
             await deleteCollectionInBatches(getUserRef().collection('settings'));
+            await deleteCollectionInBatches(getUserRef().collection('pushSubscriptions'));
+            await deleteCollectionInBatches(getUserRef().collection('pushDeliveryLog'));
             await getUserRef().delete();
             hideModal('privacyModal');
             showToast('Todos os seus dados financeiros foram eliminados.', 'success');
@@ -516,10 +783,10 @@
         }
     }
 
-    if (messaging) {
-        messaging.onMessage((payload) => {
-            if (payload.notification) {
-                showToast(`${payload.notification.title}: ${payload.notification.body}`, 'info');
+    if ('serviceWorker' in navigator) {
+        navigator.serviceWorker.addEventListener('message', (event) => {
+            if (event.data && event.data.type === 'PUSH_SUBSCRIPTION_CHANGED' && state.userId) {
+                syncDevicePushSubscriptionSilently();
             }
         });
     }
@@ -712,7 +979,7 @@
         $('app').style.display = 'block';
         loadTitle();
         startRealtime();
-        syncPushStatusUI();
+        syncDevicePushSubscriptionSilently();
 
         executarAposLoading(() => {
             esconderLoadingScreen();
@@ -776,8 +1043,21 @@
         }
     }
 
-    function logout() {
-        auth.signOut();
+    async function logout() {
+        const previousUid = state.userId;
+        try {
+            if (previousUid && 'serviceWorker' in navigator) {
+                const reg = await navigator.serviceWorker.getRegistration('/sw.js') || await navigator.serviceWorker.getRegistration();
+                const sub = reg ? await reg.pushManager.getSubscription() : null;
+                if (sub && sub.endpoint) {
+                    // Desvincula este aparelho da conta ao sair, garantindo que outro usuário no mesmo aparelho nunca receba alertas alheios
+                    await removeDeviceSubscriptionFromFirestore(previousUid, sub.endpoint);
+                }
+            }
+        } catch {
+            // Prossegue com logout mesmo offline
+        }
+        await auth.signOut();
         showToast('Você saiu da conta.', 'info');
     }
 
@@ -1716,14 +1996,23 @@
         // Logout
         $('btnLogout').addEventListener('click', logout);
 
-        // Privacy / LGPD & Hide Values
+        // Privacy / LGPD, Push & Hide Values
+        if ($('btnPushHeader')) $('btnPushHeader').addEventListener('click', togglePushConsent);
         if ($('btnToggleHideValues')) $('btnToggleHideValues').addEventListener('click', toggleHideValues);
         if ($('btnPrivacy')) $('btnPrivacy').addEventListener('click', openPrivacyModal);
         if ($('btnLoginPrivacy')) $('btnLoginPrivacy').addEventListener('click', openPrivacyModal);
         if ($('btnClosePrivacy')) $('btnClosePrivacy').addEventListener('click', () => hideModal('privacyModal'));
         if ($('btnTogglePush')) $('btnTogglePush').addEventListener('click', togglePushConsent);
+        if ($('btnTestPush')) $('btnTestPush').addEventListener('click', sendLocalTestNotification);
         if ($('btnExportData')) $('btnExportData').addEventListener('click', exportUserData);
         if ($('btnDeleteAllData')) $('btnDeleteAllData').addEventListener('click', deleteAllUserData);
+
+        // Re-sincroniza token Push quando o PWA mobile volta ao primeiro plano
+        document.addEventListener('visibilitychange', () => {
+            if (document.visibilityState === 'visible' && state.userId) {
+                syncDevicePushSubscriptionSilently();
+            }
+        });
 
         // PC mode
         $('pcModeToggle').addEventListener('change', function () {
