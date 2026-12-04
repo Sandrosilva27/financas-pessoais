@@ -22,7 +22,12 @@
     const auth = firebase.auth();
     const db = firebase.firestore();
 
-    // Cache local (IndexedDB) para carregamento instantâneo ao recarregar ou trocar de mês
+    // Cache local ilimitado (IndexedDB) para funcionamento completo offline e sincronização automática
+    try {
+        db.settings({ cacheSizeBytes: firebase.firestore.CACHE_SIZE_UNLIMITED });
+    } catch {
+        // Ignora se já inicializado
+    }
     db.enablePersistence({ synchronizeTabs: true }).catch(() => {
         // Ignora se múltiplas abas sem suporte ou navegação privada
     });
@@ -43,6 +48,11 @@
         showExpenseForm: false,
         fixedBillsSyncPromise: null,
         devicePushActive: false,
+        hasPendingIncome: false,
+        hasPendingExtras: false,
+        hasPendingBills: false,
+        hadOfflineQueue: false,
+        offlineCacheWarmedForUid: null,
         currentMonth: getCurrentMonthKey()
     };
 
@@ -183,7 +193,8 @@
             originalGroupId: data.originalGroupId || null,
             month,
             date: isValidDateString(data.date) ? data.date : `${month}-01`,
-            endDate: data.endDate || null
+            endDate: data.endDate || null,
+            pendingSync: Boolean(doc.metadata && doc.metadata.hasPendingWrites)
         };
     }
 
@@ -335,20 +346,240 @@
         return getUserRef().collection('bills');
     }
 
-    async function commitBatchOperations(operations) {
-        if (!operations.length) return;
-        for (let i = 0; i < operations.length; i += 400) {
-            const batch = db.batch();
-            operations.slice(i, i + 400).forEach((op) => {
-                if (op.type === 'delete') {
-                    batch.delete(op.ref);
-                } else if (op.type === 'update') {
-                    batch.update(op.ref, op.data);
+    // ==========================================
+    //  OFFLINE QUEUE, SMART READ/WRITE & SYNC UI
+    // ==========================================
+
+    const pendingServerAcks = new Set();
+    let syncedBannerTimer = null;
+
+    function countVisiblePendingItems() {
+        const pendingBills = state.currentBills.filter((b) => b.pendingSync).length;
+        const pendingExtras = state.currentExtras.filter((e) => e.pendingSync).length;
+        const pendingInc = state.hasPendingIncome ? 1 : 0;
+        return Math.max(pendingServerAcks.size, pendingBills + pendingExtras + pendingInc);
+    }
+
+    function hasUnsyncedChanges() {
+        return (
+            pendingServerAcks.size > 0 ||
+            state.hasPendingIncome ||
+            state.hasPendingExtras ||
+            state.hasPendingBills
+        );
+    }
+
+    function setSyncBannerVisual(mode, text, iconName) {
+        const banner = $('offlineSyncBanner');
+        const iconWrap = $('offlineSyncIconWrap');
+        const textEl = $('offlineSyncText');
+        if (!banner || !iconWrap || !textEl) return;
+
+        if (!mode) {
+            banner.style.display = 'none';
+            banner.className = 'sync-banner';
+            return;
+        }
+
+        banner.className = `sync-banner ${mode}`;
+        banner.style.display = 'flex';
+        textEl.textContent = text;
+        iconWrap.innerHTML = `<i data-lucide="${iconName}"></i>`;
+        if (window.lucide) lucide.createIcons({ root: iconWrap });
+    }
+
+    function showSyncedBannerBriefly() {
+        if (syncedBannerTimer) clearTimeout(syncedBannerTimer);
+        setSyncBannerVisual('is-synced', 'Conectado — todas as alterações foram sincronizadas!', 'check-circle');
+        syncedBannerTimer = setTimeout(() => {
+            syncedBannerTimer = null;
+            updateSyncBannerUI();
+        }, 3500);
+    }
+
+    function updateSyncBannerUI() {
+        if (!state.userId) {
+            setSyncBannerVisual(null, '', '');
+            return;
+        }
+
+        const isOnline = navigator.onLine;
+        const pendingCount = countVisiblePendingItems();
+
+        if (!isOnline) {
+            if (syncedBannerTimer) {
+                clearTimeout(syncedBannerTimer);
+                syncedBannerTimer = null;
+            }
+            const msg = pendingCount > 0
+                ? `Modo Offline · ${pendingCount} alteração(ões) salva(s) no aparelho (sincroniza ao conectar)`
+                : 'Modo Offline — consulta e novos lançamentos liberados neste aparelho';
+            setSyncBannerVisual('is-offline', msg, 'wifi-off');
+            return;
+        }
+
+        if (hasUnsyncedChanges()) {
+            if (syncedBannerTimer) {
+                clearTimeout(syncedBannerTimer);
+                syncedBannerTimer = null;
+            }
+            setSyncBannerVisual('is-syncing', 'Sincronizando alterações pendentes com a nuvem...', 'refresh-cw');
+            return;
+        }
+
+        if (!syncedBannerTimer) {
+            setSyncBannerVisual(null, '', '');
+        }
+    }
+
+    async function flushPendingWritesWhenOnline() {
+        if (!state.userId || !navigator.onLine) return;
+        const hadPendingBefore = hasUnsyncedChanges() || state.hadOfflineQueue;
+        try {
+            await db.enableNetwork().catch(() => {});
+            await db.waitForPendingWrites();
+            if (hadPendingBefore) {
+                state.hadOfflineQueue = false;
+                refreshAccumulatedBalance();
+                showSyncedBannerBriefly();
+            } else {
+                updateSyncBannerUI();
+            }
+        } catch {
+            updateSyncBannerUI();
+        }
+    }
+
+    async function getDocSmart(docRef) {
+        if (!navigator.onLine) {
+            try {
+                return await docRef.get({ source: 'cache' });
+            } catch {
+                return { exists: false, id: docRef.id, ref: docRef, data: () => ({}) };
+            }
+        }
+        try {
+            return await Promise.race([
+                docRef.get(),
+                new Promise((_, reject) => setTimeout(() => reject(new Error('doc-timeout')), 2500))
+            ]);
+        } catch {
+            try {
+                return await docRef.get({ source: 'cache' });
+            } catch {
+                return { exists: false, id: docRef.id, ref: docRef, data: () => ({}) };
+            }
+        }
+    }
+
+    async function getQuerySmart(queryRef) {
+        if (!navigator.onLine) {
+            try {
+                return await queryRef.get({ source: 'cache' });
+            } catch {
+                return { docs: [], size: 0, empty: true };
+            }
+        }
+        try {
+            return await Promise.race([
+                queryRef.get(),
+                new Promise((_, reject) => setTimeout(() => reject(new Error('query-timeout')), 2500))
+            ]);
+        } catch {
+            try {
+                return await queryRef.get({ source: 'cache' });
+            } catch {
+                return { docs: [], size: 0, empty: true };
+            }
+        }
+    }
+
+    async function runFirestoreWrite(writePromiseFn) {
+        const serverPromise = Promise.resolve(writePromiseFn());
+        let immediateError = null;
+
+        const tracked = serverPromise
+            .then(() => {
+                pendingServerAcks.delete(tracked);
+                if (pendingServerAcks.size === 0 && navigator.onLine && state.hadOfflineQueue) {
+                    state.hadOfflineQueue = false;
+                    showSyncedBannerBriefly();
                 } else {
-                    batch.set(op.ref, op.data, op.options || {});
+                    updateSyncBannerUI();
                 }
+            })
+            .catch((err) => {
+                pendingServerAcks.delete(tracked);
+                immediateError = err;
+                updateSyncBannerUI();
+                console.error('Erro ao sincronizar alteração no Firestore:', err);
+                showToast('Não foi possível sincronizar uma alteração com o servidor.', 'error');
             });
-            await batch.commit();
+
+        pendingServerAcks.add(tracked);
+        if (!navigator.onLine) {
+            state.hadOfflineQueue = true;
+        }
+        updateSyncBannerUI();
+
+        if (!navigator.onLine) {
+            await new Promise((resolve) => setTimeout(resolve, 45));
+            if (immediateError) throw immediateError;
+            return { queuedOffline: true };
+        }
+
+        const result = await Promise.race([
+            serverPromise.then(() => ({ queuedOffline: false })),
+            new Promise((resolve) =>
+                setTimeout(() => {
+                    state.hadOfflineQueue = true;
+                    resolve({ queuedOffline: true });
+                }, 1800)
+            )
+        ]);
+        updateSyncBannerUI();
+        return result;
+    }
+
+    async function commitBatchOperations(operations) {
+        if (!operations.length) return { queuedOffline: !navigator.onLine };
+        let anyQueuedOffline = false;
+        for (let i = 0; i < operations.length; i += 400) {
+            const chunk = operations.slice(i, i + 400);
+            const res = await runFirestoreWrite(() => {
+                const batch = db.batch();
+                chunk.forEach((op) => {
+                    if (op.type === 'delete') {
+                        batch.delete(op.ref);
+                    } else if (op.type === 'update') {
+                        batch.update(op.ref, op.data);
+                    } else {
+                        batch.set(op.ref, op.data, op.options || {});
+                    }
+                });
+                return batch.commit();
+            });
+            if (res && res.queuedOffline) anyQueuedOffline = true;
+        }
+        return { queuedOffline: anyQueuedOffline };
+    }
+
+    async function warmOfflineDataCache() {
+        if (!state.userId || !navigator.onLine || state.offlineCacheWarmedForUid === state.userId) return;
+        const targetUid = state.userId;
+        state.offlineCacheWarmedForUid = targetUid;
+        try {
+            // Pré-carrega todos os meses (passados, atuais e futuros) no IndexedDB para navegação livre offline
+            await Promise.all([
+                getBillsCollection().get(),
+                getUserRef().collection('income').get(),
+                getUserRef().collection('extras').get(),
+                getUserRef().collection('settings').doc('profile').get()
+            ]);
+        } catch {
+            if (state.offlineCacheWarmedForUid === targetUid) {
+                state.offlineCacheWarmedForUid = null;
+            }
         }
     }
 
@@ -361,9 +592,9 @@
         if (!state.userId) return 0;
         try {
             const [billsSnap, extrasSnap, incomeSnap] = await Promise.all([
-                getBillsCollection().where('month', '<', state.currentMonth).get(),
-                getUserRef().collection('extras').where('month', '<', state.currentMonth).get(),
-                getUserRef().collection('income').where(firebase.firestore.FieldPath.documentId(), '<', state.currentMonth).get()
+                getQuerySmart(getBillsCollection().where('month', '<', state.currentMonth)),
+                getQuerySmart(getUserRef().collection('extras').where('month', '<', state.currentMonth)),
+                getQuerySmart(getUserRef().collection('income').where(firebase.firestore.FieldPath.documentId(), '<', state.currentMonth))
             ]);
 
             const billsSum = billsSnap.docs.reduce((sum, doc) => sum + (Number(doc.data().value) || 0), 0);
@@ -563,6 +794,10 @@
             if (!sub || !sub.endpoint) return false;
 
             const subId = await computeEndpointSubId(sub.endpoint);
+            if (!navigator.onLine) {
+                const cachedSubDoc = await getDocSmart(getUserRef().collection('pushSubscriptions').doc(subId));
+                return cachedSubDoc.exists || !isPushOptedOutLocally(state.userId);
+            }
             const subDoc = await getUserRef().collection('pushSubscriptions').doc(subId).get();
             return Boolean(subDoc.exists);
         } catch {
@@ -579,7 +814,7 @@
             updatePushButtonsUI(false);
             return;
         }
-        if (Notification.permission !== 'granted' || isPushOptedOutLocally(state.userId)) {
+        if (!navigator.onLine || Notification.permission !== 'granted' || isPushOptedOutLocally(state.userId)) {
             const active = await isPushActiveOnThisDevice();
             updatePushButtonsUI(active);
             return;
@@ -688,6 +923,11 @@
     async function togglePushConsent() {
         if (!state.userId) return;
 
+        if (!navigator.onLine) {
+            showToast('Conecte-se à internet para ativar ou alterar os alertas de vencimento.', 'warning');
+            return;
+        }
+
         if (isIOSDevice() && !isStandalonePWA()) {
             showToast('No iPhone/iPad, toque em Compartilhar > "Adicionar à Tela de Início" e abra pelo atalho para ativar notificações.', 'warning');
             return;
@@ -777,12 +1017,12 @@
         showLoading();
         try {
             const [userDoc, profileDoc, billsSnap, incomeSnap, extrasSnap, pushSubsSnap] = await Promise.all([
-                getUserRef().get(),
-                getUserRef().collection('settings').doc('profile').get(),
-                getBillsCollection().get(),
-                getUserRef().collection('income').get(),
-                getUserRef().collection('extras').get(),
-                getUserRef().collection('pushSubscriptions').get()
+                getDocSmart(getUserRef()),
+                getDocSmart(getUserRef().collection('settings').doc('profile')),
+                getQuerySmart(getBillsCollection()),
+                getQuerySmart(getUserRef().collection('income')),
+                getQuerySmart(getUserRef().collection('extras')),
+                getQuerySmart(getUserRef().collection('pushSubscriptions'))
             ]);
 
             const exportPayload = {
@@ -833,6 +1073,10 @@
 
     async function deleteAllUserData() {
         if (!state.userId) return;
+        if (!navigator.onLine) {
+            showToast('Conecte-se à internet para eliminar permanentemente os dados na nuvem.', 'warning');
+            return;
+        }
         const firstConfirm = await showConfirm('Tem certeza que deseja apagar TODAS as suas rendas, despesas, configurações e assinaturas de notificações? Esta ação é irreversível.');
         if (!firstConfirm) return;
         const secondConfirm = await showConfirm('Confirmação final (LGPD Art. 18): deseja realmente eliminar todos os seus dados armazenados agora?');
@@ -874,6 +1118,7 @@
     const FRAME_FPS = 28; // 150 frames @ 28 FPS ≈ 5,3s suaves e sem aceleração
     const preloadedFrames = [];
     let preloadedFramesCount = 0;
+    let preloadedFrameErrors = 0;
     let framesPreloadStarted = false;
 
     let animacaoLoadingConcluida = false;
@@ -883,13 +1128,13 @@
     let isLoginTransitionPending = false;
 
     function preloadLoadingFrames() {
-        if (framesPreloadStarted) return;
+        if (framesPreloadStarted || !navigator.onLine) return;
         framesPreloadStarted = true;
         for (let i = 1; i <= FRAME_TOTAL; i++) {
             const img = new Image();
             img.src = `frames/frame_${String(i).padStart(3, '0')}.jpg`;
             img.onload = () => { preloadedFramesCount++; };
-            img.onerror = () => { preloadedFramesCount++; };
+            img.onerror = () => { preloadedFrameErrors++; };
             preloadedFrames.push(img);
         }
     }
@@ -933,6 +1178,17 @@
         const thisRun = loadingRunId;
         animacaoLoadingConcluida = false;
 
+        // Quando offline, pula os 150 frames de rede e abre o painel diretamente do cache local
+        if (!navigator.onLine) {
+            animacaoLoadingConcluida = true;
+            if (callbackAoConcluirAnimacao) {
+                const cb = callbackAoConcluirAnimacao;
+                callbackAoConcluirAnimacao = null;
+                cb();
+            }
+            return;
+        }
+
         // Garante visibilidade da tela de carregamento (tanto no boot quanto pós-login)
         loadingSection.classList.remove('view-loading-hidden');
         loadingSection.style.removeProperty('display');
@@ -961,6 +1217,10 @@
 
         const animate = (timestamp) => {
             if (finalizado || thisRun !== loadingRunId) return;
+            if (!navigator.onLine || preloadedFrameErrors >= 5) {
+                concluir();
+                return;
+            }
             if (!lastTime) lastTime = timestamp;
             const delta = timestamp - lastTime;
 
@@ -969,7 +1229,7 @@
                 currentFrame++;
 
                 if (currentFrame > FRAME_TOTAL) {
-                    if (preloadedFrames[FRAME_TOTAL - 1]) {
+                    if (preloadedFrames[FRAME_TOTAL - 1] && preloadedFrames[FRAME_TOTAL - 1].complete) {
                         animImg.src = preloadedFrames[FRAME_TOTAL - 1].src;
                     }
                     // Segura por 400ms no frame final antes do fade-out
@@ -977,8 +1237,9 @@
                     return;
                 }
 
-                if (preloadedFrames[currentFrame - 1]) {
-                    animImg.src = preloadedFrames[currentFrame - 1].src;
+                const nextImg = preloadedFrames[currentFrame - 1];
+                if (nextImg && nextImg.complete && nextImg.naturalWidth > 0) {
+                    animImg.src = nextImg.src;
                 }
             }
             requestAnimationFrame(animate);
@@ -986,7 +1247,11 @@
 
         const checkAndStart = () => {
             if (finalizado || thisRun !== loadingRunId) return;
-            if (preloadedFramesCount >= 5 || (preloadedFrames[0] && preloadedFrames[0].complete)) {
+            if (!navigator.onLine || preloadedFrameErrors >= 3) {
+                concluir();
+                return;
+            }
+            if (preloadedFramesCount >= 5 || (preloadedFrames[0] && preloadedFrames[0].complete && preloadedFrames[0].naturalWidth > 0)) {
                 if (preloadedFrames[0]) {
                     animImg.src = preloadedFrames[0].src;
                 }
@@ -1052,9 +1317,14 @@
         // Prepara e carrega dados do dashboard em paralelo enquanto a animação de frames roda
         $('login-screen').style.display = 'none';
         $('app').style.display = 'block';
+        updateSyncBannerUI();
         loadTitle();
         startRealtime();
+        warmOfflineDataCache();
         syncDevicePushSubscriptionSilently();
+        if (navigator.onLine) {
+            flushPendingWritesWhenOnline();
+        }
 
         executarAposLoading(() => {
             esconderLoadingScreen();
@@ -1067,6 +1337,10 @@
 
         if (!email || !pass) {
             showToast('Preencha e-mail e senha.', 'warning');
+            return;
+        }
+        if (!navigator.onLine) {
+            showToast('Sem conexão no momento. Conecte-se à internet para entrar na conta.', 'warning');
             return;
         }
 
@@ -1099,6 +1373,10 @@
             $('loginEmail').focus();
             return;
         }
+        if (!navigator.onLine) {
+            showToast('Conecte-se à internet para solicitar o link de redefinição de senha.', 'warning');
+            return;
+        }
 
         showLoading();
         try {
@@ -1119,9 +1397,16 @@
     }
 
     async function logout() {
+        if (!navigator.onLine && hasUnsyncedChanges()) {
+            const confirmOfflineLogout = await showConfirm(
+                'Você possui alterações feitas offline que ainda não foram enviadas para a nuvem. Se sair agora, elas poderão ser perdidas. Deseja realmente sair?'
+            );
+            if (!confirmOfflineLogout) return;
+        }
+
         const previousUid = state.userId;
         try {
-            if (previousUid && 'serviceWorker' in navigator) {
+            if (navigator.onLine && previousUid && 'serviceWorker' in navigator) {
                 const reg = await navigator.serviceWorker.getRegistration('/sw.js') || await navigator.serviceWorker.getRegistration();
                 const sub = reg ? await reg.pushManager.getSubscription() : null;
                 if (sub && sub.endpoint) {
@@ -1132,7 +1417,9 @@
         } catch {
             // Prossegue com logout mesmo offline
         }
+        state.offlineCacheWarmedForUid = null;
         await auth.signOut();
+        updateSyncBannerUI();
         showToast('Você saiu da conta.', 'info');
     }
 
@@ -1166,6 +1453,9 @@
         if (state.unsubIncome) { state.unsubIncome(); state.unsubIncome = null; }
         if (state.unsubBills) { state.unsubBills(); state.unsubBills = null; }
         if (state.unsubExtras) { state.unsubExtras(); state.unsubExtras = null; }
+        state.hasPendingIncome = false;
+        state.hasPendingExtras = false;
+        state.hasPendingBills = false;
     }
 
     async function loadAccumulatedForMonth(requestedMonth) {
@@ -1200,10 +1490,12 @@
 
         const requestedMonth = state.currentMonth;
 
-        // Materialização de contas fixas legadas em segundo plano (sem travar a tela inicial)
-        ensureFixedBillsMaterialized().catch(() => {});
+        // Materialização de contas fixas legadas em segundo plano apenas quando online
+        if (navigator.onLine) {
+            ensureFixedBillsMaterialized().catch(() => {});
+        }
 
-        // Carrega saldo acumulado em paralelo usando cache por mês
+        // Carrega saldo acumulado em paralelo usando cache por mês (funciona online e offline)
         loadAccumulatedForMonth(requestedMonth);
 
         const scheduleRender = () => {
@@ -1213,34 +1505,54 @@
                 state.renderFrameId = null;
                 if (state.currentMonth !== requestedMonth) return;
                 renderUI(state.currentBills, state.lastIncome, state.currentExtras);
+                updateSyncBannerUI();
             });
         };
 
         state.unsubIncome = getUserRef().collection('income').doc(requestedMonth)
-            .onSnapshot((doc) => {
+            .onSnapshot({ includeMetadataChanges: true }, (doc) => {
                 if (state.currentMonth !== requestedMonth) return;
+                const hadPending = state.hasPendingIncome;
+                state.hasPendingIncome = Boolean(doc.metadata && doc.metadata.hasPendingWrites);
+                if (state.hasPendingIncome) state.hadOfflineQueue = true;
+                if (hadPending && !state.hasPendingIncome && navigator.onLine && !hasUnsyncedChanges()) {
+                    showSyncedBannerBriefly();
+                }
                 state.lastIncome = doc.exists ? (Number(doc.data().value) || 0) : 0;
                 scheduleRender();
             }, (err) => console.error('Erro listener income:', err));
 
         state.unsubExtras = getUserRef().collection('extras')
             .where('month', '==', requestedMonth)
-            .onSnapshot((snapshot) => {
+            .onSnapshot({ includeMetadataChanges: true }, (snapshot) => {
                 if (state.currentMonth !== requestedMonth) return;
+                const hadPending = state.hasPendingExtras;
+                state.hasPendingExtras = Boolean(snapshot.metadata && snapshot.metadata.hasPendingWrites);
+                if (state.hasPendingExtras) state.hadOfflineQueue = true;
+                if (hadPending && !state.hasPendingExtras && navigator.onLine && !hasUnsyncedChanges()) {
+                    showSyncedBannerBriefly();
+                }
                 state.currentExtras = snapshot.docs.map(doc => ({
                     id: doc.id,
                     name: doc.data().name || 'Renda Extra',
                     value: Number(doc.data().value) || 0,
                     date: doc.data().date,
-                    month: doc.data().month
+                    month: doc.data().month,
+                    pendingSync: Boolean(doc.metadata && doc.metadata.hasPendingWrites)
                 }));
                 scheduleRender();
             }, (err) => console.error('Erro listener extras:', err));
 
         state.unsubBills = getBillsCollection()
             .where('month', '==', requestedMonth)
-            .onSnapshot((snapshot) => {
+            .onSnapshot({ includeMetadataChanges: true }, (snapshot) => {
                 if (state.currentMonth !== requestedMonth) return;
+                const hadPending = state.hasPendingBills;
+                state.hasPendingBills = Boolean(snapshot.metadata && snapshot.metadata.hasPendingWrites);
+                if (state.hasPendingBills) state.hadOfflineQueue = true;
+                if (hadPending && !state.hasPendingBills && navigator.onLine && !hasUnsyncedChanges()) {
+                    showSyncedBannerBriefly();
+                }
                 state.currentBills = snapshot.docs.map(normalizeBillDoc);
                 scheduleRender();
             }, (err) => console.error('Erro listener bills:', err));
@@ -1343,7 +1655,7 @@
                     </span>
                 </div>
                 <div class="card-value">${formatCurrency(bill.value)}</div>
-                <div class="card-date">${formatDate(bill.date)}${bill.isFixed ? ' · Fixa' : ''}</div>
+                <div class="card-date">${formatDate(bill.date)}${bill.isFixed ? ' · Fixa' : ''}${bill.pendingSync ? ' <span class="pending-sync-tag">· Aguardando sync</span>' : ''}</div>
                 <div class="card-actions">
                     <button class="btn-act ${bill.paid ? 'btn-reopen' : 'btn-pay'}" data-action="toggle" data-id="${escapeHtml(bill.id)}" data-paid="${bill.paid}">
                         ${bill.paid ? 'Reabrir' : 'Pagar'}
@@ -1414,7 +1726,7 @@
                 div.className = 'extra-item';
                 div.innerHTML = `
                     <div class="extra-info">
-                        <span class="extra-name">${escapeHtml(extra.name)}</span>
+                        <span class="extra-name">${escapeHtml(extra.name)}${extra.pendingSync ? ' <span class="pending-sync-tag" style="font-size:0.7rem;">· Aguardando sync</span>' : ''}</span>
                         <span class="extra-value">+ ${formatCurrency(extra.value)}</span>
                     </div>
                     <div class="extra-actions">
@@ -1535,36 +1847,54 @@
 
         showLoading();
         try {
+            const billsRef = getBillsCollection();
             if (isFixed) {
-                const billsRef = getBillsCollection();
                 const originalGroupId = billsRef.doc().id;
                 const installments = listInstallments(date, endDate);
                 if (installments.length > MAX_FIXED_MONTHS) {
                     showToast(`Limite máximo de ${MAX_FIXED_MONTHS} meses por conta fixa.`, 'warning');
-                    hideLoading();
                     return;
                 }
-                const batch = db.batch();
+                const ops = [];
                 const createdMonths = new Set();
 
                 installments.forEach((inst) => {
                     if (createdMonths.has(inst.month)) return;
                     createdMonths.add(inst.month);
-                    batch.set(
-                        billsRef.doc(buildFixedBillDocId(originalGroupId, inst.month)),
-                        createBillPayload({ name, value, category, paid: false, isFixed: true, originalGroupId, month: inst.month, date: inst.date, endDate })
-                    );
+                    ops.push({
+                        type: 'set',
+                        ref: billsRef.doc(buildFixedBillDocId(originalGroupId, inst.month)),
+                        data: createBillPayload({ name, value, category, paid: false, isFixed: true, originalGroupId, month: inst.month, date: inst.date, endDate })
+                    });
                 });
 
-                await batch.commit();
-                showToast(`Conta fixa criada (${installments.length} parcelas).`, 'success');
-            } else {
-                await getBillsCollection().add(
-                    createBillPayload({ name, value, category, paid: false, isFixed: false, originalGroupId: null, month: getMonthKeyFromDate(date), date, endDate: null })
+                const { queuedOffline } = await commitBatchOperations(ops);
+                showToast(
+                    queuedOffline
+                        ? `Conta fixa salva no aparelho (${installments.length} parcelas — sincronizará ao conectar)!`
+                        : `Conta fixa criada (${installments.length} parcelas).`,
+                    'success'
                 );
-                showToast('Despesa adicionada!', 'success');
+            } else {
+                const newDocRef = billsRef.doc();
+                const payload = createBillPayload({
+                    name,
+                    value,
+                    category,
+                    paid: false,
+                    isFixed: false,
+                    originalGroupId: null,
+                    month: getMonthKeyFromDate(date),
+                    date,
+                    endDate: null
+                });
+                const { queuedOffline } = await runFirestoreWrite(() => newDocRef.set(payload));
+                showToast(
+                    queuedOffline ? 'Despesa salva no aparelho (sincronizará ao conectar)!' : 'Despesa adicionada!',
+                    'success'
+                );
             }
-            invalidateAccumulatedCache();
+            refreshAccumulatedBalance();
             clearBillForm();
             toggleExpenseForm(false);
         } catch (err) {
@@ -1577,8 +1907,11 @@
 
     async function toggleBill(id, currentPaid) {
         try {
-            await getBillsCollection().doc(id).update({ paid: !currentPaid });
-            showToast(currentPaid ? 'Conta reaberta.' : 'Conta marcada como paga!', 'success');
+            const { queuedOffline } = await runFirestoreWrite(() =>
+                getBillsCollection().doc(id).update({ paid: !currentPaid })
+            );
+            const baseMsg = currentPaid ? 'Conta reaberta' : 'Conta marcada como paga';
+            showToast(queuedOffline ? `${baseMsg} no aparelho!` : `${baseMsg}!`, 'success');
         } catch (err) {
             console.error('Erro ao atualizar:', err);
             showToast('Erro ao atualizar status.', 'error');
@@ -1589,7 +1922,7 @@
         const billsRef = getBillsCollection();
         let billDoc;
         try {
-            billDoc = await billsRef.doc(id).get();
+            billDoc = await getDocSmart(billsRef.doc(id));
         } catch (err) {
             console.error('Erro ao consultar despesa:', err);
             showToast('Erro ao consultar despesa.', 'error');
@@ -1607,7 +1940,7 @@
             const groupId = currentBill.originalGroupId || currentBill.id;
             let groupItems = [];
             try {
-                const groupSnap = await billsRef.where('originalGroupId', '==', groupId).get();
+                const groupSnap = await getQuerySmart(billsRef.where('originalGroupId', '==', groupId));
                 const mapById = new Map();
                 groupSnap.docs.forEach((d) => mapById.set(d.id, { id: d.id, ref: d.ref, bill: normalizeBillDoc(d) }));
                 if (!mapById.has(billDoc.id)) {
@@ -1723,7 +2056,7 @@
 
         showLoading();
         try {
-            await billsRef.doc(id).delete();
+            await runFirestoreWrite(() => billsRef.doc(id).delete());
             refreshAccumulatedBalance();
             showToast('Despesa excluída.', 'success');
         } catch (err) {
@@ -1766,21 +2099,31 @@
         try {
             if (isFixed) {
                 const incomeRef = getUserRef().collection('income');
-                const batch = db.batch();
                 const lastMonth = addMonthsToMonthKey(state.currentMonth, 11);
                 const months = listMonthKeysBetween(state.currentMonth, lastMonth);
+                const ops = months.map((monthKey) => ({
+                    type: 'set',
+                    ref: incomeRef.doc(monthKey),
+                    data: { value }
+                }));
 
-                months.forEach((monthKey) => {
-                    batch.set(incomeRef.doc(monthKey), { value });
-                });
-
-                await batch.commit();
-                invalidateAccumulatedCache();
-                showToast(`Renda definida para ${months.length} meses.`, 'success');
+                const { queuedOffline } = await commitBatchOperations(ops);
+                refreshAccumulatedBalance();
+                showToast(
+                    queuedOffline
+                        ? `Renda salva no aparelho para ${months.length} meses!`
+                        : `Renda definida para ${months.length} meses.`,
+                    'success'
+                );
             } else {
-                await getUserRef().collection('income').doc(state.currentMonth).set({ value });
-                invalidateAccumulatedCache();
-                showToast('Renda do mês definida!', 'success');
+                const { queuedOffline } = await runFirestoreWrite(() =>
+                    getUserRef().collection('income').doc(state.currentMonth).set({ value })
+                );
+                refreshAccumulatedBalance();
+                showToast(
+                    queuedOffline ? 'Renda salva no aparelho (sincronizará ao conectar)!' : 'Renda do mês definida!',
+                    'success'
+                );
             }
         } catch (err) {
             console.error('Erro ao definir renda:', err);
@@ -1869,14 +2212,22 @@
 
         showLoading();
         try {
+            const extrasRef = getUserRef().collection('extras');
             if (editId) {
-                await getUserRef().collection('extras').doc(editId).update(payload);
-                showToast('Renda extra atualizada!', 'success');
+                const { queuedOffline } = await runFirestoreWrite(() => extrasRef.doc(editId).update(payload));
+                showToast(
+                    queuedOffline ? 'Renda extra atualizada no aparelho!' : 'Renda extra atualizada!',
+                    'success'
+                );
             } else {
-                await getUserRef().collection('extras').add(payload);
-                showToast('Entrada adicionada com sucesso!', 'success');
+                const newExtraRef = extrasRef.doc();
+                const { queuedOffline } = await runFirestoreWrite(() => newExtraRef.set(payload));
+                showToast(
+                    queuedOffline ? 'Entrada salva no aparelho (sincronizará ao conectar)!' : 'Entrada adicionada com sucesso!',
+                    'success'
+                );
             }
-            invalidateAccumulatedCache();
+            refreshAccumulatedBalance();
             hideModal('extraIncomeModal');
         } catch (err) {
             console.error('Erro ao salvar renda extra:', err);
@@ -1892,8 +2243,8 @@
 
         showLoading();
         try {
-            await getUserRef().collection('extras').doc(id).delete();
-            invalidateAccumulatedCache();
+            await runFirestoreWrite(() => getUserRef().collection('extras').doc(id).delete());
+            refreshAccumulatedBalance();
             showToast('Entrada excluída.', 'success');
         } catch (err) {
             console.error('Erro ao excluir renda extra:', err);
@@ -1956,7 +2307,7 @@
         showLoading();
         try {
             const billRef = billsRef.doc(billId);
-            const billDoc = await billRef.get();
+            const billDoc = await getDocSmart(billRef);
 
             if (!billDoc.exists) {
                 closeEditModal();
@@ -1970,22 +2321,24 @@
 
             // 1. Despesa avulsa continua avulsa
             if (!currentBill.isFixed && !isFixed) {
-                await billRef.set(
-                    createBillPayload({
-                        name,
-                        value,
-                        category,
-                        paid: currentBill.paid,
-                        isFixed: false,
-                        originalGroupId: null,
-                        month: nextMonth,
-                        date,
-                        endDate: null
-                    })
+                const { queuedOffline } = await runFirestoreWrite(() =>
+                    billRef.set(
+                        createBillPayload({
+                            name,
+                            value,
+                            category,
+                            paid: currentBill.paid,
+                            isFixed: false,
+                            originalGroupId: null,
+                            month: nextMonth,
+                            date,
+                            endDate: null
+                        })
+                    )
                 );
                 refreshAccumulatedBalance();
                 closeEditModal();
-                showToast('Despesa atualizada!', 'success');
+                showToast(queuedOffline ? 'Alteração salva no aparelho!' : 'Despesa atualizada!', 'success');
                 return;
             }
 
@@ -2046,7 +2399,7 @@
 
             // Carrega todas as parcelas pertencentes ao mesmo grupo da Conta Fixa
             const groupId = currentBill.originalGroupId || originalGroupId || billId;
-            const groupSnap = await billsRef.where('originalGroupId', '==', groupId).get();
+            const groupSnap = await getQuerySmart(billsRef.where('originalGroupId', '==', groupId));
             const mapById = new Map();
             groupSnap.docs.forEach((d) => mapById.set(d.id, { id: d.id, ref: d.ref, bill: normalizeBillDoc(d) }));
             if (!mapById.has(billId)) {
@@ -2346,7 +2699,7 @@
 
     async function loadTitle() {
         try {
-            const doc = await getUserRef().collection('settings').doc('profile').get();
+            const doc = await getDocSmart(getUserRef().collection('settings').doc('profile'));
             if (doc.exists && doc.data().appTitle) {
                 $('titleText').textContent = doc.data().appTitle;
             }
@@ -2355,17 +2708,20 @@
         }
     }
 
-    function editTitle() {
+    async function editTitle() {
         const title = prompt('Digite o seu nome:');
         if (!title || !title.trim()) return;
 
         const trimmed = title.trim().slice(0, 60);
-        getUserRef().collection('settings').doc('profile').set({ appTitle: trimmed }, { merge: true })
-            .then(() => {
-                $('titleText').textContent = trimmed;
-                showToast('Nome atualizado!', 'success');
-            })
-            .catch(() => showToast('Erro ao salvar nome.', 'error'));
+        try {
+            const { queuedOffline } = await runFirestoreWrite(() =>
+                getUserRef().collection('settings').doc('profile').set({ appTitle: trimmed }, { merge: true })
+            );
+            $('titleText').textContent = trimmed;
+            showToast(queuedOffline ? 'Nome salvo no aparelho!' : 'Nome atualizado!', 'success');
+        } catch {
+            showToast('Erro ao salvar nome.', 'error');
+        }
     }
 
     // ==========================================
@@ -2552,6 +2908,25 @@
         // Re-sincroniza token Push quando o PWA mobile volta ao primeiro plano
         document.addEventListener('visibilitychange', () => {
             if (document.visibilityState === 'visible' && state.userId) {
+                updateSyncBannerUI();
+                if (navigator.onLine) {
+                    flushPendingWritesWhenOnline();
+                    syncDevicePushSubscriptionSilently();
+                }
+            }
+        });
+
+        // Eventos nativos de transição Offline <-> Online para sincronização imediata
+        window.addEventListener('offline', () => {
+            updateSyncBannerUI();
+        });
+
+        window.addEventListener('online', () => {
+            updateSyncBannerUI();
+            if (state.userId) {
+                flushPendingWritesWhenOnline();
+                warmOfflineDataCache();
+                ensureFixedBillsMaterialized().catch(() => {});
                 syncDevicePushSubscriptionSilently();
             }
         });

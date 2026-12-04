@@ -1,13 +1,18 @@
-const CACHE_NAME = 'financas-static-v1.10';
+const CACHE_NAME = 'financas-static-v2.0';
 const VAPID_PUBLIC_KEY = 'BJ1sWtHHRQdhp7CxYcy6C-k8Kbzsz6rhXMJyUF_E20cA3qD-Rb51xAwNPdIJ0T_Fad3_eDgpriRhAZsA7vWPplg';
 
 const STATIC_ASSETS = [
     '/',
     '/index.html',
-    '/styles.css?v=1.8',
-    '/app.js?v=1.9',
+    '/styles.css?v=1.9',
+    '/app.js?v=2.0',
     '/manifest.json',
-    '/logo.png'
+    '/logo.png',
+    '/vendor/lucide.min.js',
+    '/vendor/chart.umd.min.js',
+    '/vendor/firebase-app-compat.js',
+    '/vendor/firebase-auth-compat.js',
+    '/vendor/firebase-firestore-compat.js'
 ];
 
 function urlB64ToUint8Array(base64String) {
@@ -19,6 +24,22 @@ function urlB64ToUint8Array(base64String) {
         outputArray[i] = rawData.charCodeAt(i);
     }
     return outputArray;
+}
+
+function fetchWithTimeout(request, timeoutMs) {
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('sw-timeout')), timeoutMs);
+        fetch(request).then(
+            (res) => {
+                clearTimeout(timer);
+                resolve(res);
+            },
+            (err) => {
+                clearTimeout(timer);
+                reject(err);
+            }
+        );
+    });
 }
 
 self.addEventListener('install', (event) => {
@@ -44,22 +65,61 @@ self.addEventListener('fetch', (event) => {
     if (req.method !== 'GET') return;
 
     const url = new URL(req.url);
-    // Cache apenas arquivos estáticos essenciais da mesma origem.
-    // Ignora /frames/ para não estourar a cota de Cache Storage em PWAs mobile (iOS/Android),
-    // o que poderia fazer o sistema operacional remover o Service Worker e desativar o Push.
+
+    // Cache opcional para fontes Google (suportam CORS, leves e sem risco de resposta opaca)
+    if (url.hostname === 'fonts.googleapis.com' || url.hostname === 'fonts.gstatic.com') {
+        event.respondWith(
+            caches.match(req).then((cached) => {
+                const networkFetch = fetch(req).then((res) => {
+                    if (res && res.status === 200) {
+                        const clone = res.clone();
+                        caches.open(CACHE_NAME).then((c) => c.put(req, clone));
+                    }
+                    return res;
+                });
+                return cached || networkFetch.catch(() => new Response('', { status: 204 }));
+            })
+        );
+        return;
+    }
+
+    // Nunca intercepta APIs externas (Firebase Auth / Cloud Firestore / Google APIs)
     if (url.origin !== self.location.origin) return;
+
+    // Ignora /frames/ para não estourar a cota de Cache Storage em PWAs mobile (iOS/Android)
     if (url.pathname.startsWith('/frames/')) return;
 
-    event.respondWith(
-        fetch(req)
-            .then((networkRes) => {
-                if (networkRes && networkRes.status === 200 && networkRes.type === 'basic') {
-                    const resClone = networkRes.clone();
-                    caches.open(CACHE_NAME).then((cache) => cache.put(req, resClone));
-                }
-                return networkRes;
+    // Bibliotecas fixas em /vendor/: Cache-First (carregamento instantâneo online e offline)
+    if (url.pathname.startsWith('/vendor/')) {
+        event.respondWith(
+            caches.match(req).then((cached) => {
+                if (cached) return cached;
+                return fetch(req).then((res) => {
+                    if (res && res.status === 200 && res.type === 'basic') {
+                        const clone = res.clone();
+                        caches.open(CACHE_NAME).then((c) => c.put(req, clone));
+                    }
+                    return res;
+                });
             })
-            .catch(() => caches.match(req).then((cached) => cached || caches.match('/index.html')))
+        );
+        return;
+    }
+
+    // App shell (HTML, CSS, JS, ícones): Network-First com timeout curto para abrir rápido mesmo em rede instável/offline
+    event.respondWith(
+        caches.match(req).then((cached) => {
+            const networkAttempt = cached ? fetchWithTimeout(req, 2500) : fetch(req);
+            return networkAttempt
+                .then((networkRes) => {
+                    if (networkRes && networkRes.status === 200 && networkRes.type === 'basic') {
+                        const resClone = networkRes.clone();
+                        caches.open(CACHE_NAME).then((cache) => cache.put(req, resClone));
+                    }
+                    return networkRes;
+                })
+                .catch(() => cached || caches.match('/index.html'));
+        })
     );
 });
 

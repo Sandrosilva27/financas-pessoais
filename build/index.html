@@ -14,17 +14,17 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap">
-    <link rel="stylesheet" href="styles.css?v=1.8">
+    <link rel="stylesheet" href="styles.css?v=1.9">
     
-    <!-- Lucide Icons (versão fixada) -->
-    <script defer src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
-    <!-- Chart.js (versão fixada) -->
-    <script defer src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
-    <!-- Firebase -->
-    <script defer src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
-    <script defer src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
-    <script defer src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
-    <script defer src="app.js?v=1.9"></script>
+    <!-- Lucide Icons (local p/ modo offline) -->
+    <script defer src="vendor/lucide.min.js"></script>
+    <!-- Chart.js (local p/ modo offline) -->
+    <script defer src="vendor/chart.umd.min.js"></script>
+    <!-- Firebase (local p/ modo offline) -->
+    <script defer src="vendor/firebase-app-compat.js"></script>
+    <script defer src="vendor/firebase-auth-compat.js"></script>
+    <script defer src="vendor/firebase-firestore-compat.js"></script>
+    <script defer src="app.js?v=2.0"></script>
 </head>
 <body>
 
@@ -102,6 +102,11 @@
                 Sair
             </button>
         </div>
+    </div>
+
+    <div id="offlineSyncBanner" class="sync-banner" style="display:none;" role="status" aria-live="polite">
+        <span id="offlineSyncIconWrap" class="sync-banner-icon"><i data-lucide="wifi-off"></i></span>
+        <span id="offlineSyncText">Modo Offline — você pode consultar e lançar normalmente</span>
     </div>
 
     <div class="month-nav" aria-label="Selecionar mês e ano">
