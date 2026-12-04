@@ -419,11 +419,15 @@
 
         await subRef.set(payload, { merge: true });
 
-        const userPatch = { pushEnabled: true };
+        // Atualiza metadados de consentimento no documento raiz sem bloquear a ativação caso haja campos antigos
+        const userPatch = {
+            pushEnabled: true,
+            fcmToken: firebase.firestore.FieldValue.delete()
+        };
         if (isNewConsent) {
             userPatch.lgpdConsentAt = nowIso;
         }
-        await db.collection('users').doc(uid).set(userPatch, { merge: true });
+        await db.collection('users').doc(uid).set(userPatch, { merge: true }).catch(() => {});
         return subId;
     }
 

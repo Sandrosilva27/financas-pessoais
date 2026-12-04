@@ -23,14 +23,15 @@ service cloud.firestore {
       return (val is int || val is float) && val > 0 && val <= 1000000000;
     }
 
-    // Documento principal do usuário (armazena apenas pushSubscription / preferências de consentimento)
+    // Documento principal do usuário (armazena preferências de consentimento e compatibilidade legada)
     match /users/{userId} {
       allow read: if isOwner(userId);
       allow create, update: if isOwner(userId)
-        && request.resource.data.keys().hasOnly(['pushSubscription', 'lgpdConsentAt', 'pushEnabled'])
+        && request.resource.data.keys().hasOnly(['pushSubscription', 'lgpdConsentAt', 'pushEnabled', 'fcmToken'])
         && (!('pushSubscription' in request.resource.data) || isValidString(request.resource.data.pushSubscription, 4096))
         && (!('pushEnabled' in request.resource.data) || request.resource.data.pushEnabled is bool)
-        && (!('lgpdConsentAt' in request.resource.data) || isValidString(request.resource.data.lgpdConsentAt, 64));
+        && (!('lgpdConsentAt' in request.resource.data) || isValidString(request.resource.data.lgpdConsentAt, 64))
+        && (!('fcmToken' in request.resource.data) || request.resource.data.fcmToken == null || isValidString(request.resource.data.fcmToken, 1024));
       allow delete: if isOwner(userId);
 
       // Assinaturas Web Push por dispositivo (permite PC + Celular simultâneos por usuário)

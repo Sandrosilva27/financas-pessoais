@@ -308,7 +308,7 @@ http.createServer(async (req, res) => {
     // ── GET / → health check para o Render saber que está vivo (acessado a cada 10 min)
     if (url.pathname === '/' && (req.method === 'GET' || req.method === 'HEAD')) {
         res.writeHead(200, { ...SECURITY_HEADERS, 'Content-Type': 'text/plain; charset=utf-8' });
-        res.end('Robô de Notificações Financeiras está ONLINE!\n');
+        res.end('Robô de Notificações Financeiras está ONLINE! (v2.0 multi-dispositivo)\n');
         return;
     }
 
