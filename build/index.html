@@ -7,14 +7,14 @@
     <meta name="description" content="Gerencie suas finanças pessoais com controle de despesas, renda e categorias.">
     <meta name="theme-color" content="#0b1220">
 
-    <link rel="icon" type="image/png" href="logo.png">
-    <link rel="apple-touch-icon" href="logo.png">
+    <link rel="icon" type="image/png" href="icon-192.png">
+    <link rel="apple-touch-icon" href="icon-192.png">
     <link rel="manifest" href="manifest.json">
 
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap">
-    <link rel="stylesheet" href="styles.css?v=1.9">
+    <link rel="stylesheet" href="styles.css?v=2.2">
     
     <!-- Lucide Icons (local p/ modo offline) -->
     <script defer src="vendor/lucide.min.js"></script>
@@ -24,7 +24,7 @@
     <script defer src="vendor/firebase-app-compat.js"></script>
     <script defer src="vendor/firebase-auth-compat.js"></script>
     <script defer src="vendor/firebase-firestore-compat.js"></script>
-    <script defer src="app.js?v=2.0"></script>
+    <script type="module" src="app.js?v=2.2"></script>
 </head>
 <body>
 
@@ -136,7 +136,7 @@
     </div>
 
     <div class="balance-card">
-        <div class="balance-label">SALDO DO MÊS</div>
+        <div class="balance-label">SALDO PREVISTO DO MÊS</div>
         <div class="balance-value" id="balance">R$ 0,00</div>
         <div class="balance-summary">
             <div class="summary-item income">
@@ -150,6 +150,25 @@
             <div class="summary-item accumulated" title="Saldo acumulado de meses anteriores">
                 <i data-lucide="landmark"></i>
                 <span>Acumulado: <strong id="accumulatedDisplay">R$ 0,00</strong></span>
+            </div>
+        </div>
+        <div class="payment-breakdown" id="paymentBreakdown">
+            <div class="payment-breakdown-stats">
+                <div class="payment-stat paid">
+                    <i data-lucide="check-circle-2"></i>
+                    <span>Pago: <strong id="paidDisplay">R$ 0,00</strong></span>
+                </div>
+                <div class="payment-stat unpaid" id="unpaidStatWrap">
+                    <i data-lucide="clock"></i>
+                    <span>Falta pagar: <strong id="unpaidDisplay">R$ 0,00</strong></span>
+                </div>
+            </div>
+            <div class="payment-progress-track" title="Progresso de quitação das despesas do mês">
+                <div class="payment-progress-fill" id="paidProgressBar" style="width: 0%;"></div>
+            </div>
+            <div class="payment-progress-meta">
+                <span id="paidProgressLabel">Nenhuma despesa lançada neste mês</span>
+                <span id="overdueAlertSummary" class="overdue-summary-pill" style="display:none;"></span>
             </div>
         </div>
     </div>
@@ -207,17 +226,12 @@
                     <input type="text" id="nameInput" placeholder="Descrição" class="full-width" maxlength="120">
                     <input type="number" id="valueInput" placeholder="Valor R$" min="0.01" step="0.01">
                     <input type="date" id="dateInput">
-                    <select id="categoryInput" class="full-width">
-                        <option value="Moradia">Moradia</option>
-                        <option value="Alimentação">Alimentação</option>
-                        <option value="Transporte">Transporte</option>
-                        <option value="Lazer">Lazer</option>
-                        <option value="Fatura">Fatura</option>
-                        <option value="Boleto">Boleto</option>
-                        <option value="Empréstimos">Empréstimos</option>
-                        <option value="Compras Online">Compras Online</option>
-                        <option value="Outros">Outros</option>
-                    </select>
+                    <div class="category-row full-width">
+                        <select id="categoryInput" aria-label="Categoria da despesa"></select>
+                        <button type="button" id="btnManageCategories" class="btn-manage-cat" title="Gerenciar categorias personalizadas" aria-label="Gerenciar categorias">
+                            <i data-lucide="tags"></i>
+                        </button>
+                    </div>
                     <div class="fixed-toggle full-width">
                         <label>
                             <i data-lucide="pin"></i>
@@ -252,11 +266,33 @@
                 </div>
             </div>
 
+            <div class="list-toolbar" id="listToolbar">
+                <div class="toolbar-search-row">
+                    <div class="search-input-wrap">
+                        <i data-lucide="search" class="search-icon"></i>
+                        <input type="search" id="billSearchInput" placeholder="Buscar despesa ou categoria..." autocomplete="off" aria-label="Buscar despesas">
+                        <button type="button" id="btnClearSearch" class="btn-clear-search" style="display:none;" title="Limpar busca" aria-label="Limpar busca">
+                            <i data-lucide="x"></i>
+                        </button>
+                    </div>
+                    <select id="filterCategorySelect" class="filter-category-select" aria-label="Filtrar por categoria">
+                        <option value="all">Todas categorias</option>
+                    </select>
+                </div>
+                <div class="filter-pills" id="statusFilterPills" role="tablist" aria-label="Filtrar despesas por status">
+                    <button type="button" class="filter-pill active" data-status-filter="all">Todas <span class="pill-count" id="countAll">0</span></button>
+                    <button type="button" class="filter-pill" data-status-filter="pending">Pendentes <span class="pill-count" id="countPending">0</span></button>
+                    <button type="button" class="filter-pill" data-status-filter="paid">Pagas <span class="pill-count" id="countPaid">0</span></button>
+                    <button type="button" class="filter-pill filter-pill-overdue" data-status-filter="overdue">Vencidas <span class="pill-count" id="countOverdue">0</span></button>
+                </div>
+            </div>
+
             <div class="grid" id="list"></div>
 
             <div id="emptyState" class="empty-state" style="display:none;">
                 <i data-lucide="inbox"></i>
-                <p>Nenhuma despesa neste mês</p>
+                <p id="emptyStateText">Nenhuma despesa neste mês</p>
+                <button type="button" id="btnResetFilters" class="btn-reset-filters" style="display:none;">Limpar busca e filtros</button>
             </div>
         </div>
     </div>
@@ -271,17 +307,12 @@
         <input type="text" id="editName" placeholder="Descrição" maxlength="120">
         <input type="number" id="editValue" placeholder="Valor R$" min="0.01" step="0.01">
         <input type="date" id="editDate">
-        <select id="editCategory" class="full-width" style="margin-bottom: 10px;">
-            <option value="Moradia">Moradia</option>
-            <option value="Alimentação">Alimentação</option>
-            <option value="Transporte">Transporte</option>
-            <option value="Lazer">Lazer</option>
-            <option value="Fatura">Fatura</option>
-            <option value="Boleto">Boleto</option>
-            <option value="Empréstimos">Empréstimos</option>
-            <option value="Compras Online">Compras Online</option>
-            <option value="Outros">Outros</option>
-        </select>
+        <div class="category-row full-width" style="margin-bottom: 10px;">
+            <select id="editCategory" aria-label="Categoria da despesa"></select>
+            <button type="button" id="btnManageCategoriesEdit" class="btn-manage-cat" title="Gerenciar categorias personalizadas" aria-label="Gerenciar categorias">
+                <i data-lucide="tags"></i>
+            </button>
+        </div>
         <div class="fixed-toggle full-width" style="margin-bottom: 10px;">
             <label>
                 <i data-lucide="pin"></i>
@@ -371,12 +402,48 @@
                 <i data-lucide="download"></i>
                 Exportar Meus Dados (JSON)
             </button>
+            <button id="btnImportData" type="button" class="btn-privacy-action">
+                <i data-lucide="upload"></i>
+                Importar / Restaurar Backup (JSON)
+            </button>
+            <input type="file" id="importDataFileInput" accept="application/json,.json" style="display:none;">
             <button id="btnDeleteAllData" type="button" class="btn-privacy-danger">
                 <i data-lucide="trash-2"></i>
                 Apagar Todos os Meus Dados
             </button>
         </div>
         <button id="btnClosePrivacy" type="button" class="btn-cancel">FECHAR</button>
+    </div>
+</div>
+
+<!-- ===== EDIT TITLE MODAL ===== -->
+<div id="titleModal" class="modal-overlay">
+    <div class="modal-box">
+        <h3><i data-lucide="user-pen"></i> Nome do Painel</h3>
+        <p>Personalize o nome exibido no topo do aplicativo.</p>
+        <input type="text" id="titleModalInput" placeholder="Ex: Finanças do João" maxlength="60" autocomplete="off">
+        <button id="btnSaveTitle" type="button" class="btn-save">
+            <i data-lucide="check"></i>
+            SALVAR
+        </button>
+        <button id="btnCloseTitle" type="button" class="btn-cancel">CANCELAR</button>
+    </div>
+</div>
+
+<!-- ===== MANAGE CATEGORIES MODAL ===== -->
+<div id="categoryModal" class="modal-overlay modal-overlay-top">
+    <div class="modal-box category-modal-box">
+        <h3><i data-lucide="tags"></i> Categorias</h3>
+        <p>Adicione categorias personalizadas para organizar melhor seus gastos.</p>
+        <div class="category-add-row">
+            <input type="text" id="newCategoryInput" placeholder="Nova categoria (ex: Saúde, Pets)" maxlength="40" autocomplete="off">
+            <button type="button" id="btnAddCategory" class="btn-income" title="Criar categoria">
+                <i data-lucide="plus"></i>
+                CRIAR
+            </button>
+        </div>
+        <div id="customCategoriesList" class="custom-categories-list"></div>
+        <button id="btnCloseCategories" type="button" class="btn-cancel">FECHAR</button>
     </div>
 </div>
 

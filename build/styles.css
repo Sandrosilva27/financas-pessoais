@@ -1394,6 +1394,8 @@ body.hide-values #balance,
 body.hide-values #incomeDisplay,
 body.hide-values #expenseDisplay,
 body.hide-values #accumulatedDisplay,
+body.hide-values #paidDisplay,
+body.hide-values #unpaidDisplay,
 body.hide-values #btnEditIncome span,
 body.hide-values .card-value,
 body.hide-values .extra-value,
@@ -1494,4 +1496,455 @@ body.hide-values .chart-legend {
     width: 100%;
     height: 100%;
     object-fit: contain;
+}
+
+/* ==========================================
+   Pago vs. Falta Pagar & Alertas de Vencimento
+   ========================================== */
+.payment-breakdown {
+    margin-top: 16px;
+    padding: 14px 16px 12px;
+    border-radius: var(--radius-md);
+    background: rgba(15, 23, 42, 0.55);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+    text-align: left;
+}
+
+.payment-breakdown-stats {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+}
+
+.payment-stat {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.8rem;
+    color: var(--text-dim);
+}
+
+.payment-stat svg {
+    width: 15px;
+    height: 15px;
+    flex-shrink: 0;
+}
+
+.payment-stat.paid svg,
+.payment-stat.paid strong {
+    color: var(--success);
+}
+
+.payment-stat.unpaid svg {
+    color: var(--warning);
+}
+
+.payment-stat.unpaid strong {
+    color: var(--text-main);
+}
+
+.payment-stat.unpaid.has-overdue svg,
+.payment-stat.unpaid.has-overdue strong {
+    color: var(--danger);
+}
+
+.payment-progress-track {
+    width: 100%;
+    height: 7px;
+    border-radius: 999px;
+    background: rgba(51, 65, 85, 0.65);
+    overflow: hidden;
+}
+
+.payment-progress-fill {
+    height: 100%;
+    border-radius: 999px;
+    background: linear-gradient(90deg, var(--success), var(--accent));
+    transition: width 0.35s ease;
+}
+
+.payment-progress-meta {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
+    font-size: 0.72rem;
+    color: var(--text-muted);
+    flex-wrap: wrap;
+}
+
+.overdue-summary-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 9px;
+    border-radius: 999px;
+    background: rgba(239, 68, 68, 0.16);
+    border: 1px solid rgba(239, 68, 68, 0.45);
+    color: #fca5a5;
+    font-weight: 700;
+    font-size: 0.7rem;
+    cursor: pointer;
+    transition: background var(--transition), color var(--transition);
+}
+
+.overdue-summary-pill:hover {
+    background: var(--danger);
+    color: white;
+}
+
+/* Estados visuais dos cards de despesas */
+.card.vencida {
+    border-left-color: var(--danger);
+    border-color: rgba(239, 68, 68, 0.32);
+    border-left-width: 4px;
+    background: linear-gradient(90deg, rgba(239, 68, 68, 0.11) 0%, rgba(30, 41, 59, 0.45) 55%);
+}
+
+.card.vence-hoje {
+    border-left-color: var(--warning);
+    border-color: rgba(245, 158, 11, 0.32);
+    border-left-width: 4px;
+    background: linear-gradient(90deg, rgba(245, 158, 11, 0.11) 0%, rgba(30, 41, 59, 0.45) 55%);
+}
+
+.card-meta-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-bottom: 10px;
+}
+
+.card-meta-row .card-date {
+    margin-bottom: 0;
+}
+
+.status-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 0.68rem;
+    font-weight: 700;
+    letter-spacing: 0.2px;
+}
+
+.status-badge svg {
+    width: 11px;
+    height: 11px;
+}
+
+.badge-overdue {
+    background: rgba(239, 68, 68, 0.18);
+    border: 1px solid rgba(239, 68, 68, 0.45);
+    color: #fca5a5;
+}
+
+.badge-due-today {
+    background: rgba(245, 158, 11, 0.18);
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    color: #fde68a;
+}
+
+.badge-paid {
+    background: rgba(16, 185, 129, 0.16);
+    border: 1px solid rgba(16, 185, 129, 0.4);
+    color: #6ee7b7;
+}
+
+.badge-installment {
+    background: rgba(168, 85, 247, 0.14);
+    border: 1px solid rgba(168, 85, 247, 0.35);
+    color: #d8b4fe;
+}
+
+/* ==========================================
+   Busca, Filtros Rápidos e Categorias
+   ========================================== */
+.list-toolbar {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    margin: 8px 0 16px;
+}
+
+.toolbar-search-row {
+    display: flex;
+    gap: 8px;
+    align-items: stretch;
+}
+
+.search-input-wrap {
+    position: relative;
+    flex: 1;
+    display: flex;
+    align-items: center;
+}
+
+.search-input-wrap .search-icon {
+    position: absolute;
+    left: 12px;
+    width: 16px;
+    height: 16px;
+    color: var(--text-muted);
+    pointer-events: none;
+}
+
+.search-input-wrap input {
+    min-height: 40px;
+    padding: 8px 34px 8px 36px;
+    font-size: 0.85rem;
+    border-radius: var(--radius-sm);
+    background: rgba(17, 24, 39, 0.65);
+}
+
+.btn-clear-search {
+    position: absolute;
+    right: 8px;
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    padding: 4px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    transition: color var(--transition), background var(--transition);
+}
+
+.btn-clear-search:hover {
+    color: var(--text-main);
+    background: rgba(255, 255, 255, 0.08);
+}
+
+.btn-clear-search svg {
+    width: 14px;
+    height: 14px;
+}
+
+.filter-category-select {
+    width: 185px;
+    min-height: 40px;
+    padding: 8px 32px 8px 12px;
+    font-size: 0.82rem;
+    flex-shrink: 0;
+}
+
+.filter-pills {
+    display: flex;
+    gap: 6px;
+    overflow-x: auto;
+    padding-bottom: 2px;
+    scrollbar-width: none;
+}
+
+.filter-pills::-webkit-scrollbar {
+    display: none;
+}
+
+.filter-pill {
+    background: rgba(30, 41, 59, 0.55);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    color: var(--text-dim);
+    border-radius: 999px;
+    padding: 6px 12px;
+    font-size: 0.76rem;
+    font-weight: 600;
+    font-family: inherit;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    white-space: nowrap;
+    transition: background var(--transition), color var(--transition), border-color var(--transition);
+}
+
+.filter-pill:hover {
+    border-color: rgba(6, 182, 212, 0.45);
+    color: var(--text-main);
+}
+
+.filter-pill.active {
+    background: var(--accent);
+    border-color: var(--accent);
+    color: white;
+}
+
+.filter-pill-overdue.has-items:not(.active) {
+    border-color: rgba(239, 68, 68, 0.45);
+    color: #fca5a5;
+    background: rgba(239, 68, 68, 0.1);
+}
+
+.filter-pill-overdue.active {
+    background: var(--danger);
+    border-color: var(--danger);
+    color: white;
+}
+
+.pill-count {
+    background: rgba(15, 23, 42, 0.45);
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 0.68rem;
+    font-weight: 700;
+}
+
+.filter-pill.active .pill-count {
+    background: rgba(255, 255, 255, 0.22);
+    color: white;
+}
+
+.btn-reset-filters {
+    margin-top: 12px;
+    background: rgba(6, 182, 212, 0.14);
+    border: 1px solid rgba(6, 182, 212, 0.4);
+    color: var(--accent);
+    border-radius: var(--radius-sm);
+    padding: 8px 14px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background var(--transition), color var(--transition);
+}
+
+.btn-reset-filters:hover {
+    background: var(--accent);
+    color: white;
+}
+
+/* Seletor + Gerenciador de Categorias */
+.category-row {
+    display: flex;
+    gap: 8px;
+    align-items: stretch;
+}
+
+.category-row select {
+    flex: 1;
+    margin-bottom: 0 !important;
+}
+
+.btn-manage-cat {
+    width: 45px;
+    min-height: 45px;
+    flex-shrink: 0;
+    background: rgba(6, 182, 212, 0.12);
+    border: 1px solid rgba(6, 182, 212, 0.35);
+    color: var(--accent);
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background var(--transition), color var(--transition), transform var(--transition);
+}
+
+.btn-manage-cat:hover {
+    background: var(--accent);
+    color: white;
+    transform: translateY(-1px);
+}
+
+.btn-manage-cat svg {
+    width: 18px;
+    height: 18px;
+}
+
+.category-modal-box {
+    max-width: 420px;
+}
+
+.category-add-row {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 14px;
+}
+
+.category-add-row input {
+    margin-bottom: 0;
+    flex: 1;
+}
+
+.custom-categories-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    max-height: 230px;
+    overflow-y: auto;
+    margin-bottom: 12px;
+    text-align: left;
+    padding-right: 2px;
+}
+
+.category-chip-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 8px 12px;
+    border-radius: var(--radius-sm);
+    background: rgba(15, 23, 42, 0.55);
+    border: 1px solid rgba(255, 255, 255, 0.07);
+    font-size: 0.84rem;
+}
+
+.category-chip-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-weight: 500;
+    color: var(--text-main);
+}
+
+.category-default-tag {
+    font-size: 0.68rem;
+    color: var(--text-muted);
+    background: rgba(51, 65, 85, 0.45);
+    padding: 2px 7px;
+    border-radius: 999px;
+}
+
+.btn-remove-cat {
+    background: transparent;
+    border: none;
+    color: var(--text-muted);
+    cursor: pointer;
+    padding: 4px;
+    border-radius: 50%;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition: background var(--transition), color var(--transition);
+}
+
+.btn-remove-cat:hover {
+    background: rgba(239, 68, 68, 0.2);
+    color: var(--danger);
+}
+
+.btn-remove-cat svg {
+    width: 14px;
+    height: 14px;
+}
+
+@media (max-width: 480px) {
+    .toolbar-search-row {
+        flex-direction: column;
+    }
+    .filter-category-select {
+        width: 100%;
+    }
+    .payment-breakdown-stats {
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 6px;
+    }
 }

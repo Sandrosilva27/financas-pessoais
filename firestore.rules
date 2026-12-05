@@ -106,8 +106,12 @@ service cloud.firestore {
         allow read: if isOwner(userId);
         allow create, update: if isOwner(userId)
           && settingId == 'profile'
-          && request.resource.data.keys().hasOnly(['appTitle'])
-          && isValidString(request.resource.data.appTitle, 60);
+          && request.resource.data.keys().hasOnly(['appTitle', 'customCategories'])
+          && (!('appTitle' in request.resource.data) || isValidString(request.resource.data.appTitle, 60))
+          && (!('customCategories' in request.resource.data) || (
+            request.resource.data.customCategories is list
+            && request.resource.data.customCategories.size() <= 40
+          ));
         allow delete: if isOwner(userId);
       }
     }

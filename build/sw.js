@@ -1,13 +1,25 @@
-const CACHE_NAME = 'financas-static-v2.0';
+const CACHE_NAME = 'financas-static-v2.2';
 const VAPID_PUBLIC_KEY = 'BJ1sWtHHRQdhp7CxYcy6C-k8Kbzsz6rhXMJyUF_E20cA3qD-Rb51xAwNPdIJ0T_Fad3_eDgpriRhAZsA7vWPplg';
 
 const STATIC_ASSETS = [
     '/',
     '/index.html',
-    '/styles.css?v=1.9',
-    '/app.js?v=2.0',
+    '/styles.css?v=2.2',
+    '/app.js?v=2.2',
+    '/js/config.js',
+    '/js/utils.js',
+    '/js/state.js',
+    '/js/ui.js',
+    '/js/offline.js',
+    '/js/categories.js',
+    '/js/render.js',
+    '/js/finance.js',
+    '/js/push.js',
     '/manifest.json',
     '/logo.png',
+    '/icon-192.png',
+    '/icon-512.png',
+    '/icon-maskable-512.png',
     '/vendor/lucide.min.js',
     '/vendor/chart.umd.min.js',
     '/vendor/firebase-app-compat.js',
@@ -118,7 +130,7 @@ self.addEventListener('fetch', (event) => {
                     }
                     return networkRes;
                 })
-                .catch(() => cached || caches.match('/index.html'));
+                .catch(() => cached || (req.mode === 'navigate' ? caches.match('/index.html') : Response.error()));
         })
     );
 });
@@ -137,8 +149,8 @@ self.addEventListener('push', (event) => {
     const targetUrl = data.url || '/';
     const options = {
         body: data.body || 'Você tem uma conta vencendo em breve.',
-        icon: '/logo.png',
-        badge: '/logo.png',
+        icon: '/icon-192.png',
+        badge: '/icon-192.png',
         tag: data.tag || `financas-push-${Date.now()}`,
         renotify: true,
         vibrate: [200, 100, 200],
