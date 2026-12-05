@@ -100,12 +100,20 @@ const verificarContas = async ({ forcarReenvio = false } = {}) => {
     console.log(`[VERIFICAR] Horário atual (UTC): ${new Date().toISOString()}`);
 
     const datasAlvo = [
-        { data: hojeBRT, texto: 'vence HOJE' },
-        { data: getDateBRT(1), texto: 'vence AMANHÃ' },
-        { data: getDateBRT(2), texto: 'vence em 2 dias' }
+        { data: getDateBRT(-7), texto: 'está ATRASADA há 7 dias', tipo: 'overdue' },
+        { data: getDateBRT(-3), texto: 'está ATRASADA há 3 dias', tipo: 'overdue' },
+        { data: getDateBRT(-2), texto: 'está ATRASADA há 2 dias', tipo: 'overdue' },
+        { data: getDateBRT(-1), texto: 'venceu ONTEM (em atraso)', tipo: 'overdue' },
+        { data: hojeBRT, texto: 'vence HOJE', tipo: 'today' },
+        { data: getDateBRT(1), texto: 'vence AMANHÃ', tipo: 'upcoming' },
+        { data: getDateBRT(2), texto: 'vence em 2 dias', tipo: 'upcoming' }
     ];
 
-    console.log(`[VERIFICAR] Datas analisadas (BRT): ${datasAlvo.map(d => d.data).join(' | ')}`);
+    const mapaAlvos = new Map(datasAlvo.map((d) => [d.data, d]));
+    const dataMin = datasAlvo[0].data;
+    const dataMax = datasAlvo[datasAlvo.length - 1].data;
+
+    console.log(`[VERIFICAR] Janela analisada (BRT): ${dataMin} até ${dataMax}`);
 
     let totalEncontradas = 0;
     let totalNotificadas = 0;
@@ -114,24 +122,25 @@ const verificarContas = async ({ forcarReenvio = false } = {}) => {
     // Agrupa contas pendentes estritamente por userId para isolamento total entre usuários
     // e para ler os dispositivos de cada usuário apenas uma vez por execução.
     const contasPorUsuario = new Map();
+    const contagemPorData = new Map(datasAlvo.map((d) => [d.data, 0]));
 
-    for (const alvo of datasAlvo) {
-        let contasSnapshot;
-        try {
-            contasSnapshot = await db.collectionGroup('bills')
-                .where('paid', '==', false)
-                .where('date', '==', alvo.data)
-                .get();
-        } catch (queryError) {
-            console.error(`[VERIFICAR] Erro na query para ${alvo.data}:`, queryError.message);
-            continue;
-        }
+    let rangeSnapshot = null;
+    try {
+        rangeSnapshot = await db.collectionGroup('bills')
+            .where('paid', '==', false)
+            .where('date', '>=', dataMin)
+            .where('date', '<=', dataMax)
+            .get();
+    } catch (queryError) {
+        console.error(`[VERIFICAR] Erro na consulta de contas (${dataMin}..${dataMax}):`, queryError.message);
+    }
 
-        const qtd = contasSnapshot.size;
-        totalEncontradas += qtd;
-        console.log(`\n[${alvo.texto.toUpperCase()}] ${qtd} conta(s) encontrada(s) para ${alvo.data}`);
+    if (rangeSnapshot) {
+        for (const doc of rangeSnapshot.docs) {
+            const dadosConta = doc.data();
+            const alvo = mapaAlvos.get(dadosConta.date);
+            if (!alvo) continue;
 
-        for (const doc of contasSnapshot.docs) {
             // Valida hierarquia exata: users/{userId}/bills/{billId}
             const billsCol = doc.ref.parent;
             const userRef = billsCol ? billsCol.parent : null;
@@ -142,15 +151,25 @@ const verificarContas = async ({ forcarReenvio = false } = {}) => {
                 continue;
             }
 
+            totalEncontradas++;
+            contagemPorData.set(alvo.data, (contagemPorData.get(alvo.data) || 0) + 1);
+
             const userId = userRef.id;
             if (!contasPorUsuario.has(userId)) {
                 contasPorUsuario.set(userId, { userRef, itens: [] });
             }
             contasPorUsuario.get(userId).itens.push({
                 billId: doc.id,
-                conta: doc.data(),
+                conta: dadosConta,
                 alvo
             });
+        }
+    }
+
+    for (const alvo of datasAlvo) {
+        const qtd = contagemPorData.get(alvo.data) || 0;
+        if (qtd > 0 || alvo.tipo !== 'overdue') {
+            console.log(`[${alvo.texto.toUpperCase()}] ${qtd} conta(s) encontrada(s) para ${alvo.data}`);
         }
     }
 
@@ -191,15 +210,19 @@ const verificarContas = async ({ forcarReenvio = false } = {}) => {
             const valorFormatado = formatarMoeda(value);
             const descricaoConta = `${category || 'Conta'} - ${valorFormatado}${name ? ` (${name})` : ''}`;
 
+            const tituloPush = alvo.tipo === 'overdue'
+                ? '⚠️ Conta em Atraso!'
+                : (alvo.tipo === 'today' ? '🚨 Conta vence HOJE!' : '📅 Lembrete de Vencimento');
+
             const payload = {
-                title: alvo.texto === 'vence HOJE' ? '🚨 Conta vence HOJE!' : '📅 Lembrete de Vencimento',
+                title: tituloPush,
                 body: `${descricaoConta} ${alvo.texto}!`,
-                tag: `bill-${billId}-${alvo.data}`,
+                tag: `bill-${billId}-${hojeBRT}`,
                 url: '/'
             };
 
             for (const disp of dispositivos) {
-                const chaveEntrega = `${billId}_${alvo.data}_${hashCurto(disp.sub.endpoint)}`;
+                const chaveEntrega = `${billId}_${hojeBRT}_${hashCurto(disp.sub.endpoint)}`;
                 if (!forcarReenvio && enviadosHoje[chaveEntrega]) {
                     totalJaEnviadasHoje++;
                     continue;

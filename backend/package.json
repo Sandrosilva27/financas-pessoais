@@ -5,6 +5,7 @@
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
+    "diagnose": "node test_query.js",
     "test": "echo \"Error: no test specified\" && exit 1"
   },
   "keywords": [],
@@ -14,7 +15,6 @@
   "dependencies": {
     "dotenv": "^17.4.2",
     "firebase-admin": "^14.2.0",
-    "node-cron": "^4.6.0",
     "web-push": "^3.6.7"
   }
 }
