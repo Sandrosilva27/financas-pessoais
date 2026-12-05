@@ -40,17 +40,37 @@ import { refreshFixedInstallmentIndex, renderUI } from './render.js';
 
 // ---- Immediate Optimistic UI State Sync ----
 
-function applyLocalBillOperations(operations) {
-    if (!Array.isArray(operations) || operations.length === 0) return;
+const toggleCooldownMap = new Map();
+
+function applyLocalBillOperations(operations, { trackOptimistic = true } = {}) {
+    if (!Array.isArray(operations) || operations.length === 0) return null;
+
+    if (state.renderFrameId) {
+        cancelAnimationFrame(state.renderFrameId);
+        state.renderFrameId = null;
+    }
 
     const billsMap = new Map(state.currentBills.map((b) => [b.id, { ...b }]));
+    const token = ++state.optimisticOpSeq;
+    const now = Date.now();
 
     operations.forEach((op) => {
-        const docId = op.ref && op.ref.id ? op.ref.id : null;
+        const docId = op.id || (op.ref && op.ref.id) || null;
         if (!docId) return;
 
         if (op.type === 'delete') {
             billsMap.delete(docId);
+            if (trackOptimistic) {
+                state.optimisticBillOps.set(docId, {
+                    token,
+                    type: 'delete',
+                    data: null,
+                    month: null,
+                    updatedAt: now,
+                    settledAt: null,
+                    queuedOffline: false
+                });
+            }
             return;
         }
 
@@ -64,29 +84,57 @@ function applyLocalBillOperations(operations) {
                     billsMap.set(docId, updated);
                 }
             }
+            if (trackOptimistic) {
+                const prevEntry = state.optimisticBillOps.get(docId);
+                const mergedData = prevEntry && prevEntry.type !== 'delete'
+                    ? { ...(prevEntry.data || {}), ...(op.data || {}) }
+                    : { ...(op.data || {}) };
+                const nextType = prevEntry && prevEntry.type === 'set' ? 'set' : 'update';
+                const nextMonth = mergedData.month || (existing ? existing.month : (prevEntry ? prevEntry.month : state.currentMonth));
+                state.optimisticBillOps.set(docId, {
+                    token,
+                    type: nextType,
+                    data: mergedData,
+                    month: nextMonth,
+                    updatedAt: now,
+                    settledAt: null,
+                    queuedOffline: false
+                });
+            }
             return;
         }
 
         const d = op.data || {};
         const month = d.month || (isValidDateString(d.date) ? getMonthKeyFromDate(d.date) : state.currentMonth);
+        const normalizedDate = isValidDateString(d.date) ? d.date : `${month}-01`;
         if (month !== state.currentMonth) {
             billsMap.delete(docId);
-            return;
+        } else {
+            billsMap.set(docId, {
+                id: docId,
+                name: d.name || '',
+                value: Number(d.value) || 0,
+                category: d.category || 'Outros',
+                paid: Boolean(d.paid),
+                isFixed: Boolean(d.isFixed),
+                originalGroupId: d.originalGroupId || null,
+                month,
+                date: normalizedDate,
+                endDate: d.endDate || null,
+                pendingSync: !navigator.onLine
+            });
         }
-
-        billsMap.set(docId, {
-            id: docId,
-            name: d.name || '',
-            value: Number(d.value) || 0,
-            category: d.category || 'Outros',
-            paid: Boolean(d.paid),
-            isFixed: Boolean(d.isFixed),
-            originalGroupId: d.originalGroupId || null,
-            month,
-            date: isValidDateString(d.date) ? d.date : `${month}-01`,
-            endDate: d.endDate || null,
-            pendingSync: !navigator.onLine
-        });
+        if (trackOptimistic) {
+            state.optimisticBillOps.set(docId, {
+                token,
+                type: 'set',
+                data: { ...d, month, date: normalizedDate },
+                month,
+                updatedAt: now,
+                settledAt: null,
+                queuedOffline: false
+            });
+        }
     });
 
     state.currentBills = Array.from(billsMap.values());
@@ -95,6 +143,157 @@ function applyLocalBillOperations(operations) {
     syncCategorySelects();
     renderUI(state.currentBills, state.lastIncome, state.currentExtras);
     updateSyncBannerUI();
+    return token;
+}
+
+function getOperationDocIds(operations) {
+    return (operations || [])
+        .map((op) => op.id || (op.ref && op.ref.id) || null)
+        .filter(Boolean);
+}
+
+function markOptimisticBillsSettled(docIds, token, { queuedOffline = false } = {}) {
+    if (!token || !Array.isArray(docIds) || docIds.length === 0) return;
+    const settledAt = Date.now();
+    docIds.forEach((docId) => {
+        const entry = state.optimisticBillOps.get(docId);
+        if (entry && entry.token === token) {
+            entry.settledAt = settledAt;
+            entry.queuedOffline = Boolean(queuedOffline);
+        }
+    });
+
+    if (!queuedOffline) {
+        const idSet = new Set(docIds);
+        let clearedPendingInMemory = false;
+        state.currentBills = state.currentBills.map((bill) => {
+            if (idSet.has(bill.id) && bill.pendingSync) {
+                clearedPendingInMemory = true;
+                return { ...bill, pendingSync: false };
+            }
+            return bill;
+        });
+        if (clearedPendingInMemory) {
+            renderUI(state.currentBills, state.lastIncome, state.currentExtras);
+        }
+        updateSyncBannerUI();
+    }
+}
+
+function revertOptimisticBills(docIds, token) {
+    if (!Array.isArray(docIds) || docIds.length === 0) return;
+    docIds.forEach((docId) => {
+        const entry = state.optimisticBillOps.get(docId);
+        if (entry && (!token || entry.token === token)) {
+            state.optimisticBillOps.delete(docId);
+        }
+    });
+}
+
+function snapshotSatisfiesOptimistic(snapshotBill, entry, monthKey) {
+    if (entry.type === 'delete') {
+        return !snapshotBill;
+    }
+
+    const d = entry.data || {};
+    if (entry.type === 'update') {
+        if (!snapshotBill) {
+            return Boolean(d.month && d.month !== monthKey);
+        }
+        return Object.keys(d).every((key) => {
+            if (key === 'paid' || key === 'isFixed') {
+                return Boolean(snapshotBill[key]) === Boolean(d[key]);
+            }
+            if (key === 'value') {
+                return Number(snapshotBill.value) === Number(d.value);
+            }
+            if (key === 'endDate' || key === 'originalGroupId') {
+                return (snapshotBill[key] || null) === (d[key] || null);
+            }
+            return snapshotBill[key] === d[key];
+        });
+    }
+
+    const targetMonth = entry.month || d.month || monthKey;
+    if (targetMonth !== monthKey) {
+        return !snapshotBill;
+    }
+    if (!snapshotBill) return false;
+    return (
+        snapshotBill.name === (d.name || '') &&
+        Number(snapshotBill.value) === (Number(d.value) || 0) &&
+        snapshotBill.category === (d.category || 'Outros') &&
+        Boolean(snapshotBill.paid) === Boolean(d.paid) &&
+        Boolean(snapshotBill.isFixed) === Boolean(d.isFixed) &&
+        snapshotBill.month === targetMonth &&
+        snapshotBill.date === (isValidDateString(d.date) ? d.date : `${targetMonth}-01`) &&
+        (snapshotBill.endDate || null) === (d.endDate || null) &&
+        (snapshotBill.originalGroupId || null) === (d.originalGroupId || null)
+    );
+}
+
+export function mergeOptimisticBillsWithSnapshot(snapshotBills, monthKey) {
+    const billsMap = new Map((snapshotBills || []).map((b) => [b.id, { ...b }]));
+    const now = Date.now();
+
+    for (const [docId, entry] of Array.from(state.optimisticBillOps.entries())) {
+        const snapshotBill = billsMap.get(docId);
+
+        if (snapshotSatisfiesOptimistic(snapshotBill, entry, monthKey)) {
+            state.optimisticBillOps.delete(docId);
+            continue;
+        }
+
+        const settledExpired = Boolean(entry.settledAt) && !entry.queuedOffline && (now - entry.settledAt > 12000);
+        const unsettledExpired = !entry.settledAt && navigator.onLine && !entry.queuedOffline && (now - entry.updatedAt > 60000);
+        if (settledExpired || unsettledExpired) {
+            state.optimisticBillOps.delete(docId);
+            continue;
+        }
+
+        if (entry.type === 'delete') {
+            billsMap.delete(docId);
+            continue;
+        }
+
+        if (entry.type === 'update') {
+            if (snapshotBill) {
+                const updated = {
+                    ...snapshotBill,
+                    ...(entry.data || {}),
+                    pendingSync: snapshotBill.pendingSync || Boolean(entry.queuedOffline) || !entry.settledAt
+                };
+                if (updated.month && updated.month !== monthKey) {
+                    billsMap.delete(docId);
+                } else {
+                    billsMap.set(docId, updated);
+                }
+            }
+            continue;
+        }
+
+        const d = entry.data || {};
+        const targetMonth = entry.month || d.month || monthKey;
+        if (targetMonth !== monthKey) {
+            billsMap.delete(docId);
+        } else {
+            billsMap.set(docId, {
+                id: docId,
+                name: d.name || '',
+                value: Number(d.value) || 0,
+                category: d.category || 'Outros',
+                paid: Boolean(d.paid),
+                isFixed: Boolean(d.isFixed),
+                originalGroupId: d.originalGroupId || null,
+                month: targetMonth,
+                date: isValidDateString(d.date) ? d.date : `${targetMonth}-01`,
+                endDate: d.endDate || null,
+                pendingSync: Boolean(snapshotBill && snapshotBill.pendingSync) || Boolean(entry.queuedOffline) || !entry.settledAt
+            });
+        }
+    }
+
+    return Array.from(billsMap.values());
 }
 
 // ---- Legacy Fixed Bills Materialization ----
@@ -200,6 +399,8 @@ export async function addBill() {
     }
 
     showLoading();
+    let opToken = null;
+    let opDocIds = [];
     try {
         const billsRef = getBillsCollection();
         const touchedMonths = new Set();
@@ -224,9 +425,11 @@ export async function addBill() {
             });
 
             state.fixedInstallmentMeta.set(originalGroupId, Array.from(touchedMonths).sort());
-            applyLocalBillOperations(ops);
+            opDocIds = getOperationDocIds(ops);
+            opToken = applyLocalBillOperations(ops);
 
             const { queuedOffline } = await commitBatchOperations(ops);
+            markOptimisticBillsSettled(opDocIds, opToken, { queuedOffline });
             refreshFixedInstallmentIndex();
             showToast(
                 queuedOffline
@@ -250,9 +453,12 @@ export async function addBill() {
                 endDate: null
             });
 
-            applyLocalBillOperations([{ type: 'set', ref: newDocRef, data: payload }]);
+            const ops = [{ type: 'set', ref: newDocRef, data: payload }];
+            opDocIds = getOperationDocIds(ops);
+            opToken = applyLocalBillOperations(ops);
 
             const { queuedOffline } = await runFirestoreWrite(() => newDocRef.set(payload));
+            markOptimisticBillsSettled(opDocIds, opToken, { queuedOffline });
             showToast(
                 queuedOffline ? 'Despesa salva no aparelho (sincronizará ao conectar)!' : 'Despesa adicionada!',
                 'success'
@@ -263,6 +469,7 @@ export async function addBill() {
         clearBillForm();
         toggleExpenseForm(false);
     } catch (err) {
+        revertOptimisticBills(opDocIds, opToken);
         console.error('Erro ao adicionar:', err);
         showToast('Erro ao adicionar despesa.', 'error');
     } finally {
@@ -270,19 +477,60 @@ export async function addBill() {
     }
 }
 
-export async function toggleBill(id, currentPaid) {
+export async function toggleBill(id, fallbackCurrentPaid) {
+    if (!id) return;
+
+    const now = Date.now();
+    const lastClick = toggleCooldownMap.get(id) || 0;
+    if (now - lastClick < 350) return;
+    toggleCooldownMap.set(id, now);
+
+    const liveBill = state.currentBills.find((b) => b.id === id);
+    const currentPaid = liveBill ? Boolean(liveBill.paid) : Boolean(fallbackCurrentPaid);
     const nextPaid = !currentPaid;
     const billRef = getBillsCollection().doc(id);
 
     // Atualização otimista instantânea na tela
-    applyLocalBillOperations([{ type: 'update', ref: billRef, data: { paid: nextPaid } }]);
+    const opToken = applyLocalBillOperations([{ type: 'update', id, ref: billRef, data: { paid: nextPaid } }]);
 
     try {
-        const { queuedOffline } = await runFirestoreWrite(() => billRef.update({ paid: nextPaid }));
+        const { queuedOffline } = await runFirestoreWrite(async () => {
+            try {
+                return await billRef.update({ paid: nextPaid });
+            } catch (writeErr) {
+                if (
+                    writeErr &&
+                    writeErr.code === 'permission-denied' &&
+                    liveBill &&
+                    liveBill.name &&
+                    isPositiveFinite(Number(liveBill.value)) &&
+                    isValidDateString(liveBill.date)
+                ) {
+                    const fallbackPayload = createBillPayload({
+                        name: liveBill.name,
+                        value: Number(liveBill.value),
+                        category: liveBill.category || 'Outros',
+                        paid: nextPaid,
+                        isFixed: Boolean(liveBill.isFixed),
+                        originalGroupId: liveBill.originalGroupId || null,
+                        month: liveBill.month || getMonthKeyFromDate(liveBill.date),
+                        date: liveBill.date,
+                        endDate: liveBill.endDate || null
+                    });
+                    return await billRef.set(fallbackPayload);
+                }
+                throw writeErr;
+            }
+        });
+        markOptimisticBillsSettled([id], opToken, { queuedOffline });
         const baseMsg = currentPaid ? 'Conta reaberta' : 'Conta marcada como paga';
         showToast(queuedOffline ? `${baseMsg} no aparelho!` : `${baseMsg}!`, 'success');
     } catch (err) {
-        applyLocalBillOperations([{ type: 'update', ref: billRef, data: { paid: currentPaid } }]);
+        const activeEntry = state.optimisticBillOps.get(id);
+        if (!activeEntry || activeEntry.token === opToken) {
+            revertOptimisticBills([id], opToken);
+            applyLocalBillOperations([{ type: 'update', id, ref: billRef, data: { paid: currentPaid } }], { trackOptimistic: false });
+        }
         console.error('Erro ao atualizar:', err);
         showToast('Erro ao atualizar status.', 'error');
     }
@@ -426,14 +674,22 @@ export async function removeBill(id) {
                     state.fixedInstallmentMeta.delete(groupId);
                 }
 
-                applyLocalBillOperations(ops);
-                await commitBatchOperations(ops);
-                refreshFixedInstallmentIndex();
-                await refreshLedgerForMonths(touchedMonths);
-                showToast(
-                    deletedCount === 1 ? 'Parcela excluída.' : `${deletedCount} parcelas excluídas.`,
-                    'success'
-                );
+                let opToken = null;
+                const opDocIds = getOperationDocIds(ops);
+                try {
+                    opToken = applyLocalBillOperations(ops);
+                    const { queuedOffline } = await commitBatchOperations(ops);
+                    markOptimisticBillsSettled(opDocIds, opToken, { queuedOffline });
+                    refreshFixedInstallmentIndex();
+                    await refreshLedgerForMonths(touchedMonths);
+                    showToast(
+                        deletedCount === 1 ? 'Parcela excluída.' : `${deletedCount} parcelas excluídas.`,
+                        'success'
+                    );
+                } catch (batchErr) {
+                    revertOptimisticBills(opDocIds, opToken);
+                    throw batchErr;
+                }
             } catch (err) {
                 console.error('Erro ao excluir parcelas:', err);
                 showToast('Erro ao excluir conta fixa.', 'error');
@@ -448,13 +704,18 @@ export async function removeBill(id) {
     if (!confirmed) return;
 
     showLoading();
+    const deleteOps = [{ type: 'delete', ref: billRef }];
+    const deleteDocIds = getOperationDocIds(deleteOps);
+    let deleteOpToken = null;
     try {
-        applyLocalBillOperations([{ type: 'delete', ref: billRef }]);
-        await runFirestoreWrite(() => billRef.delete());
+        deleteOpToken = applyLocalBillOperations(deleteOps);
+        const { queuedOffline } = await runFirestoreWrite(() => billRef.delete());
+        markOptimisticBillsSettled(deleteDocIds, deleteOpToken, { queuedOffline });
         if (currentBill.isFixed) refreshFixedInstallmentIndex();
         await refreshLedgerForMonths([currentBill.month]);
         showToast('Despesa excluída.', 'success');
     } catch (err) {
+        revertOptimisticBills(deleteDocIds, deleteOpToken);
         console.error('Erro ao excluir:', err);
         showToast('Erro ao excluir despesa.', 'error');
     } finally {
@@ -578,13 +839,21 @@ export async function saveEdit() {
                 endDate: null
             });
 
-            applyLocalBillOperations([{ type: 'set', ref: billRef, data: payload }]);
+            const ops = [{ type: 'set', ref: billRef, data: payload }];
+            const opDocIds = getOperationDocIds(ops);
+            const opToken = applyLocalBillOperations(ops);
             closeEditModal();
 
-            const { queuedOffline } = await runFirestoreWrite(() => billRef.set(payload));
-            await refreshLedgerForMonths(touchedMonths);
-            showToast(queuedOffline ? 'Alteração salva no aparelho!' : 'Despesa atualizada!', 'success');
-            return;
+            try {
+                const { queuedOffline } = await runFirestoreWrite(() => billRef.set(payload));
+                markOptimisticBillsSettled(opDocIds, opToken, { queuedOffline });
+                await refreshLedgerForMonths(touchedMonths);
+                showToast(queuedOffline ? 'Alteração salva no aparelho!' : 'Despesa atualizada!', 'success');
+                return;
+            } catch (writeErr) {
+                revertOptimisticBills(opDocIds, opToken);
+                throw writeErr;
+            }
         }
 
         // 2. Despesa avulsa convertida em Conta Fixa
@@ -637,14 +906,21 @@ export async function saveEdit() {
             });
 
             state.fixedInstallmentMeta.set(newGroupId, Array.from(createdMonths).sort());
-            applyLocalBillOperations(ops);
+            const opDocIds = getOperationDocIds(ops);
+            const opToken = applyLocalBillOperations(ops);
             closeEditModal();
 
-            await commitBatchOperations(ops);
-            refreshFixedInstallmentIndex();
-            await refreshLedgerForMonths(touchedMonths);
-            showToast(`Conta fixa configurada (${installments.length} parcelas).`, 'success');
-            return;
+            try {
+                const { queuedOffline } = await commitBatchOperations(ops);
+                markOptimisticBillsSettled(opDocIds, opToken, { queuedOffline });
+                refreshFixedInstallmentIndex();
+                await refreshLedgerForMonths(touchedMonths);
+                showToast(`Conta fixa configurada (${installments.length} parcelas).`, 'success');
+                return;
+            } catch (writeErr) {
+                revertOptimisticBills(opDocIds, opToken);
+                throw writeErr;
+            }
         }
 
         // Carrega todas as parcelas pertencentes ao mesmo grupo da Conta Fixa
@@ -733,19 +1009,26 @@ export async function saveEdit() {
                 state.fixedInstallmentMeta.delete(groupId);
             }
 
-            applyLocalBillOperations(ops);
+            const opDocIds = getOperationDocIds(ops);
+            const opToken = applyLocalBillOperations(ops);
             closeEditModal();
 
-            await commitBatchOperations(ops);
-            refreshFixedInstallmentIndex();
-            await refreshLedgerForMonths(touchedMonths);
-            showToast(
-                unfixChoice === 'remove_future' && futureItems.length > 0
-                    ? `Conta convertida em avulsa e ${futureItems.length} parcela(s) futura(s) removida(s).`
-                    : (otherItems.length === 0 ? 'Despesa atualizada!' : 'Despesa desvinculada como avulsa!'),
-                'success'
-            );
-            return;
+            try {
+                const { queuedOffline } = await commitBatchOperations(ops);
+                markOptimisticBillsSettled(opDocIds, opToken, { queuedOffline });
+                refreshFixedInstallmentIndex();
+                await refreshLedgerForMonths(touchedMonths);
+                showToast(
+                    unfixChoice === 'remove_future' && futureItems.length > 0
+                        ? `Conta convertida em avulsa e ${futureItems.length} parcela(s) futura(s) removida(s).`
+                        : (otherItems.length === 0 ? 'Despesa atualizada!' : 'Despesa desvinculada como avulsa!'),
+                    'success'
+                );
+                return;
+            } catch (writeErr) {
+                revertOptimisticBills(opDocIds, opToken);
+                throw writeErr;
+            }
         }
 
         // 4. Conta Fixa continua Fixa
@@ -935,12 +1218,19 @@ export async function saveEdit() {
         });
 
         state.fixedInstallmentMeta.set(groupId, Array.from(existingMonths).sort());
-        applyLocalBillOperations(ops);
+        const opDocIds = getOperationDocIds(ops);
+        const opToken = applyLocalBillOperations(ops);
         closeEditModal();
 
-        await commitBatchOperations(ops);
-        refreshFixedInstallmentIndex();
-        await refreshLedgerForMonths(touchedMonths);
+        try {
+            const { queuedOffline } = await commitBatchOperations(ops);
+            markOptimisticBillsSettled(opDocIds, opToken, { queuedOffline });
+            refreshFixedInstallmentIndex();
+            await refreshLedgerForMonths(touchedMonths);
+        } catch (writeErr) {
+            revertOptimisticBills(opDocIds, opToken);
+            throw writeErr;
+        }
 
         if (orphanItemsBeyondEnd.length > 0) {
             showToast(`Conta fixa atualizada (${orphanItemsBeyondEnd.length} parcela(s) excedente(s) removida(s)).`, 'success');

@@ -55,6 +55,7 @@ import {
 } from './js/render.js';
 import {
     ensureFixedBillsMaterialized,
+    mergeOptimisticBillsWithSnapshot,
     addBill,
     toggleBill,
     removeBill,
@@ -98,6 +99,7 @@ function clearSensitiveUI() {
     state.ledgerHydratedForUid = null;
     state.ledgerHydrationPromise = null;
     state.fixedInstallmentMeta.clear();
+    state.optimisticBillOps.clear();
     state.customCategories = [];
     state.statusFilter = 'all';
     state.categoryFilter = 'all';
@@ -275,13 +277,15 @@ function stopRealtime() {
     state.hasPendingBills = false;
 }
 
-function startRealtime() {
+function startRealtime({ keepCurrentData = false } = {}) {
     if (!state.userId) return;
 
     stopRealtime();
-    state.lastIncome = 0;
-    state.currentBills = [];
-    state.currentExtras = [];
+    if (!keepCurrentData) {
+        state.lastIncome = 0;
+        state.currentBills = [];
+        state.currentExtras = [];
+    }
 
     const requestedMonth = state.currentMonth;
 
@@ -350,7 +354,8 @@ function startRealtime() {
             if (hadPending && !state.hasPendingBills && navigator.onLine && !hasUnsyncedChanges()) {
                 showSyncedBannerBriefly();
             }
-            state.currentBills = snapshot.docs.map((doc) => normalizeBillDoc(doc, requestedMonth));
+            const snapshotBills = snapshot.docs.map((doc) => normalizeBillDoc(doc, requestedMonth));
+            state.currentBills = mergeOptimisticBillsWithSnapshot(snapshotBills, requestedMonth);
             const billsSum = state.currentBills.reduce((s, b) => s + b.value, 0);
             setLedgerMonthSlice(requestedMonth, { bills: billsSum });
             syncCategorySelects();
@@ -486,7 +491,7 @@ function registerOfflineServiceWorker() {
             refreshingBySw = true;
             window.location.reload();
         });
-        navigator.serviceWorker.register('/sw.js').then((reg) => {
+        navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' }).then((reg) => {
             reg.update().catch(() => {});
         }).catch(() => {});
     }
@@ -618,13 +623,34 @@ function bindEvents() {
     }
 
     // Visibilidade & Conectividade
+    let lastHiddenAt = 0;
     document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState === 'hidden') {
+            lastHiddenAt = Date.now();
+            return;
+        }
         if (document.visibilityState === 'visible' && state.userId) {
             updateSyncBannerUI();
             if (navigator.onLine) {
                 flushPendingWritesWhenOnline();
                 syncDevicePushSubscriptionSilently();
+                if ('serviceWorker' in navigator) {
+                    navigator.serviceWorker.getRegistration('/sw.js')
+                        .then((reg) => { if (reg) return reg.update(); })
+                        .catch(() => {});
+                }
             }
+            if (lastHiddenAt && Date.now() - lastHiddenAt > 30000) {
+                lastHiddenAt = 0;
+                startRealtime({ keepCurrentData: true });
+            }
+        }
+    });
+
+    window.addEventListener('pageshow', (e) => {
+        if (e.persisted && state.userId) {
+            startRealtime({ keepCurrentData: true });
+            updateSyncBannerUI();
         }
     });
 

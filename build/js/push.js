@@ -57,7 +57,7 @@ function setPushOptOutLocally(uid, optedOut) {
 }
 
 async function getActiveServiceWorkerRegistration() {
-    const reg = await navigator.serviceWorker.register('/sw.js');
+    const reg = await navigator.serviceWorker.register('/sw.js', { updateViaCache: 'none' });
     reg.update().catch(() => {});
     if (reg.active) return reg;
     return await navigator.serviceWorker.ready;

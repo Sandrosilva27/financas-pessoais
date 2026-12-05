@@ -35,6 +35,8 @@ export const state = {
     hasPendingExtras: false,
     hasPendingBills: false,
     hadOfflineQueue: false,
+    optimisticBillOps: new Map(), // Map<billId, { token, type, data, month, updatedAt, settledAt, queuedOffline }>
+    optimisticOpSeq: 0,
     currentMonth: getCurrentMonthKey()
 };
 

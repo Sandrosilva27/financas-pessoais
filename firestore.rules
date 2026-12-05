@@ -74,8 +74,8 @@ service cloud.firestore {
           && request.resource.data.isFixed is bool
           && isValidMonth(request.resource.data.month)
           && isValidDate(request.resource.data.date)
-          && (request.resource.data.endDate == null || isValidDate(request.resource.data.endDate))
-          && (request.resource.data.originalGroupId == null || isValidString(request.resource.data.originalGroupId, 128));
+          && (!('endDate' in request.resource.data) || request.resource.data.endDate == null || isValidDate(request.resource.data.endDate))
+          && (!('originalGroupId' in request.resource.data) || request.resource.data.originalGroupId == null || isValidString(request.resource.data.originalGroupId, 128));
         allow delete: if isOwner(userId);
       }
 

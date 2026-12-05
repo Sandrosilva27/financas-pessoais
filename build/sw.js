@@ -1,11 +1,11 @@
-const CACHE_NAME = 'financas-static-v2.3';
+const CACHE_NAME = 'financas-static-v2.4';
 const VAPID_PUBLIC_KEY = 'BJ1sWtHHRQdhp7CxYcy6C-k8Kbzsz6rhXMJyUF_E20cA3qD-Rb51xAwNPdIJ0T_Fad3_eDgpriRhAZsA7vWPplg';
 
 const STATIC_ASSETS = [
     '/',
     '/index.html',
-    '/styles.css?v=2.3',
-    '/app.js?v=2.3',
+    '/styles.css?v=2.4',
+    '/app.js?v=2.4',
     '/js/config.js',
     '/js/utils.js',
     '/js/state.js',
@@ -38,10 +38,10 @@ function urlB64ToUint8Array(base64String) {
     return outputArray;
 }
 
-function fetchWithTimeout(request, timeoutMs) {
+function fetchWithTimeout(input, timeoutMs, init) {
     return new Promise((resolve, reject) => {
         const timer = setTimeout(() => reject(new Error('sw-timeout')), timeoutMs);
-        fetch(request).then(
+        fetch(input, init).then(
             (res) => {
                 clearTimeout(timer);
                 resolve(res);
@@ -57,7 +57,15 @@ function fetchWithTimeout(request, timeoutMs) {
 self.addEventListener('install', (event) => {
     event.waitUntil(
         caches.open(CACHE_NAME)
-            .then((cache) => cache.addAll(STATIC_ASSETS))
+            .then((cache) => Promise.all(
+                STATIC_ASSETS.map(async (assetUrl) => {
+                    const res = await fetch(new Request(assetUrl, { cache: 'reload' }));
+                    if (!res.ok) {
+                        throw new Error(`Falha ao armazenar asset em cache: ${assetUrl} (${res.status})`);
+                    }
+                    await cache.put(assetUrl, res);
+                })
+            ))
             .then(() => self.skipWaiting())
     );
 });
@@ -121,7 +129,9 @@ self.addEventListener('fetch', (event) => {
     // App shell (HTML, CSS, JS, ícones): Network-First com timeout curto para abrir rápido mesmo em rede instável/offline
     event.respondWith(
         caches.match(req).then((cached) => {
-            const networkAttempt = cached ? fetchWithTimeout(req, 2500) : fetch(req);
+            const networkAttempt = cached
+                ? fetchWithTimeout(req.url, 2500, { cache: 'no-cache' })
+                : fetch(req.url, { cache: 'no-cache' });
             return networkAttempt
                 .then((networkRes) => {
                     if (networkRes && networkRes.status === 200 && networkRes.type === 'basic') {
