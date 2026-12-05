@@ -31,10 +31,71 @@ import {
     getQuerySmart,
     runFirestoreWrite,
     commitBatchOperations,
-    refreshLedgerForMonths
+    setLedgerMonthSlice,
+    refreshLedgerForMonths,
+    updateSyncBannerUI
 } from './offline.js';
 import { syncCategorySelects } from './categories.js';
-import { refreshFixedInstallmentIndex } from './render.js';
+import { refreshFixedInstallmentIndex, renderUI } from './render.js';
+
+// ---- Immediate Optimistic UI State Sync ----
+
+function applyLocalBillOperations(operations) {
+    if (!Array.isArray(operations) || operations.length === 0) return;
+
+    const billsMap = new Map(state.currentBills.map((b) => [b.id, { ...b }]));
+
+    operations.forEach((op) => {
+        const docId = op.ref && op.ref.id ? op.ref.id : null;
+        if (!docId) return;
+
+        if (op.type === 'delete') {
+            billsMap.delete(docId);
+            return;
+        }
+
+        if (op.type === 'update') {
+            const existing = billsMap.get(docId);
+            if (existing) {
+                const updated = { ...existing, ...op.data, pendingSync: !navigator.onLine };
+                if (updated.month && updated.month !== state.currentMonth) {
+                    billsMap.delete(docId);
+                } else {
+                    billsMap.set(docId, updated);
+                }
+            }
+            return;
+        }
+
+        const d = op.data || {};
+        const month = d.month || (isValidDateString(d.date) ? getMonthKeyFromDate(d.date) : state.currentMonth);
+        if (month !== state.currentMonth) {
+            billsMap.delete(docId);
+            return;
+        }
+
+        billsMap.set(docId, {
+            id: docId,
+            name: d.name || '',
+            value: Number(d.value) || 0,
+            category: d.category || 'Outros',
+            paid: Boolean(d.paid),
+            isFixed: Boolean(d.isFixed),
+            originalGroupId: d.originalGroupId || null,
+            month,
+            date: isValidDateString(d.date) ? d.date : `${month}-01`,
+            endDate: d.endDate || null,
+            pendingSync: !navigator.onLine
+        });
+    });
+
+    state.currentBills = Array.from(billsMap.values());
+    const billsSum = state.currentBills.reduce((s, b) => s + b.value, 0);
+    setLedgerMonthSlice(state.currentMonth, { bills: billsSum });
+    syncCategorySelects();
+    renderUI(state.currentBills, state.lastIncome, state.currentExtras);
+    updateSyncBannerUI();
+}
 
 // ---- Legacy Fixed Bills Materialization ----
 
@@ -115,7 +176,7 @@ export async function addBill() {
     const date = $('dateInput').value;
     const category = $('categoryInput').value;
     const isFixed = $('isFixed').checked;
-    const endDate = $('endDateInput').value;
+    let endDate = $('endDateInput').value;
 
     if (!name || !isPositiveFinite(value) || !isValidDateString(date)) {
         showToast('Preencha todos os campos obrigatórios com valores válidos.', 'warning');
@@ -130,8 +191,12 @@ export async function addBill() {
         return;
     }
     if (isFixed && endDate < date) {
-        showToast('A data final precisa ser maior ou igual à data inicial.', 'warning');
-        return;
+        if (getMonthKeyFromDate(endDate) === getMonthKeyFromDate(date)) {
+            endDate = date;
+        } else {
+            showToast('A data final precisa ser maior ou igual à data inicial.', 'warning');
+            return;
+        }
     }
 
     showLoading();
@@ -158,6 +223,9 @@ export async function addBill() {
                 });
             });
 
+            state.fixedInstallmentMeta.set(originalGroupId, Array.from(touchedMonths).sort());
+            applyLocalBillOperations(ops);
+
             const { queuedOffline } = await commitBatchOperations(ops);
             refreshFixedInstallmentIndex();
             showToast(
@@ -181,6 +249,9 @@ export async function addBill() {
                 date,
                 endDate: null
             });
+
+            applyLocalBillOperations([{ type: 'set', ref: newDocRef, data: payload }]);
+
             const { queuedOffline } = await runFirestoreWrite(() => newDocRef.set(payload));
             showToast(
                 queuedOffline ? 'Despesa salva no aparelho (sincronizará ao conectar)!' : 'Despesa adicionada!',
@@ -200,13 +271,18 @@ export async function addBill() {
 }
 
 export async function toggleBill(id, currentPaid) {
+    const nextPaid = !currentPaid;
+    const billRef = getBillsCollection().doc(id);
+
+    // Atualização otimista instantânea na tela
+    applyLocalBillOperations([{ type: 'update', ref: billRef, data: { paid: nextPaid } }]);
+
     try {
-        const { queuedOffline } = await runFirestoreWrite(() =>
-            getBillsCollection().doc(id).update({ paid: !currentPaid })
-        );
+        const { queuedOffline } = await runFirestoreWrite(() => billRef.update({ paid: nextPaid }));
         const baseMsg = currentPaid ? 'Conta reaberta' : 'Conta marcada como paga';
         showToast(queuedOffline ? `${baseMsg} no aparelho!` : `${baseMsg}!`, 'success');
     } catch (err) {
+        applyLocalBillOperations([{ type: 'update', ref: billRef, data: { paid: currentPaid } }]);
         console.error('Erro ao atualizar:', err);
         showToast('Erro ao atualizar status.', 'error');
     }
@@ -214,21 +290,27 @@ export async function toggleBill(id, currentPaid) {
 
 export async function removeBill(id) {
     const billsRef = getBillsCollection();
-    let billDoc;
-    try {
-        billDoc = await getDocSmart(billsRef.doc(id));
-    } catch (err) {
-        console.error('Erro ao consultar despesa:', err);
-        showToast('Erro ao consultar despesa.', 'error');
-        return;
+    const memoryBill = state.currentBills.find((b) => b.id === id);
+    let currentBill = memoryBill || null;
+    const billRef = billsRef.doc(id);
+
+    if (!currentBill) {
+        try {
+            const billDoc = await getDocSmart(billRef);
+            if (billDoc.exists) {
+                currentBill = normalizeBillDoc(billDoc, state.currentMonth);
+            }
+        } catch (err) {
+            console.error('Erro ao consultar despesa:', err);
+            showToast('Erro ao consultar despesa.', 'error');
+            return;
+        }
     }
 
-    if (!billDoc.exists) {
+    if (!currentBill) {
         showToast('Despesa não encontrada.', 'warning');
         return;
     }
-
-    const currentBill = normalizeBillDoc(billDoc, state.currentMonth);
 
     if (currentBill.isFixed) {
         const groupId = currentBill.originalGroupId || currentBill.id;
@@ -237,8 +319,8 @@ export async function removeBill(id) {
             const groupSnap = await getQuerySmart(billsRef.where('originalGroupId', '==', groupId));
             const mapById = new Map();
             groupSnap.docs.forEach((d) => mapById.set(d.id, { id: d.id, ref: d.ref, bill: normalizeBillDoc(d, state.currentMonth) }));
-            if (!mapById.has(billDoc.id)) {
-                mapById.set(billDoc.id, { id: billDoc.id, ref: billDoc.ref, bill: currentBill });
+            if (!mapById.has(id)) {
+                mapById.set(id, { id, ref: billRef, bill: currentBill });
             }
             groupItems = Array.from(mapById.values());
         } catch (err) {
@@ -285,7 +367,7 @@ export async function removeBill(id) {
                 let deletedCount = 0;
 
                 if (choice === 'only_this') {
-                    ops.push({ type: 'delete', ref: billDoc.ref });
+                    ops.push({ type: 'delete', ref: billRef });
                     touchedMonths.add(currentBill.month);
                     deletedCount = 1;
 
@@ -304,6 +386,9 @@ export async function removeBill(id) {
                                 });
                             }
                         });
+                        state.fixedInstallmentMeta.set(groupId, remaining.map((x) => x.bill.month).sort());
+                    } else {
+                        state.fixedInstallmentMeta.delete(groupId);
                     }
                 } else if (choice === 'this_and_future') {
                     const toDelete = groupItems.filter((x) => x.bill.month >= currentBill.month);
@@ -328,6 +413,9 @@ export async function removeBill(id) {
                                 });
                             }
                         });
+                        state.fixedInstallmentMeta.set(groupId, remainingPast.map((x) => x.bill.month).sort());
+                    } else {
+                        state.fixedInstallmentMeta.delete(groupId);
                     }
                 } else if (choice === 'all') {
                     groupItems.forEach((x) => {
@@ -335,8 +423,10 @@ export async function removeBill(id) {
                         touchedMonths.add(x.bill.month);
                     });
                     deletedCount = groupItems.length;
+                    state.fixedInstallmentMeta.delete(groupId);
                 }
 
+                applyLocalBillOperations(ops);
                 await commitBatchOperations(ops);
                 refreshFixedInstallmentIndex();
                 await refreshLedgerForMonths(touchedMonths);
@@ -359,7 +449,8 @@ export async function removeBill(id) {
 
     showLoading();
     try {
-        await runFirestoreWrite(() => billsRef.doc(id).delete());
+        applyLocalBillOperations([{ type: 'delete', ref: billRef }]);
+        await runFirestoreWrite(() => billRef.delete());
         if (currentBill.isFixed) refreshFixedInstallmentIndex();
         await refreshLedgerForMonths([currentBill.month]);
         showToast('Despesa excluída.', 'success');
@@ -382,18 +473,38 @@ export function clearBillForm() {
 
 // ---- Edit Bill Modal ----
 
-export function openEditModal(id, name, value, date, category, isFixed, endDate, originalGroupId) {
-    const safeCategory = category || 'Outros';
-    syncCategorySelects(null, safeCategory);
+export function openEditModal(id, fallbackName, fallbackValue, fallbackDate, fallbackCategory, fallbackIsFixed, fallbackEndDate, fallbackOriginalGroupId) {
+    // Lê sempre do estado em memória mais recente para refletir edições anteriores sem precisar recarregar o app
+    const liveBill = state.currentBills.find((b) => b.id === id);
+    const name = liveBill ? liveBill.name : fallbackName;
+    const value = liveBill ? liveBill.value : fallbackValue;
+    const date = liveBill ? liveBill.date : fallbackDate;
+    const category = (liveBill ? liveBill.category : fallbackCategory) || 'Outros';
+    const rawIsFixed = liveBill ? Boolean(liveBill.isFixed) : Boolean(fallbackIsFixed);
+    const rawEndDate = liveBill ? (liveBill.endDate || '') : (fallbackEndDate || '');
+    const originalGroupId = liveBill ? (liveBill.originalGroupId || '') : (fallbackOriginalGroupId || '');
+
+    // Se for uma conta de parcela única (1/1 no mesmo mês sem repetições em outros meses),
+    // abre como despesa simples (1 única data) para não exigir duas datas do usuário.
+    const groupKey = originalGroupId || id;
+    const knownMonths = state.fixedInstallmentMeta.get(groupKey) || [];
+    const isSingleInstallmentSameMonth =
+        rawIsFixed &&
+        knownMonths.length <= 1 &&
+        (!rawEndDate || (isValidDateString(date) && getMonthKeyFromDate(rawEndDate) === getMonthKeyFromDate(date)));
+
+    const effectiveIsFixed = rawIsFixed && !isSingleInstallmentSameMonth;
+
+    syncCategorySelects(null, category);
     $('editId').value = id;
     $('editName').value = name;
     $('editValue').value = value;
     $('editDate').value = date;
-    $('editCategory').value = safeCategory;
-    $('editIsFixed').checked = isFixed;
-    $('editEndDateInput').value = endDate || '';
-    $('editOriginalGroupId').value = originalGroupId || '';
-    $('editEndDateWrap').style.display = isFixed ? 'block' : 'none';
+    $('editCategory').value = category;
+    $('editIsFixed').checked = effectiveIsFixed;
+    $('editEndDateInput').value = effectiveIsFixed ? rawEndDate : '';
+    $('editOriginalGroupId').value = originalGroupId;
+    $('editEndDateWrap').style.display = effectiveIsFixed ? 'flex' : 'none';
     showModal('editModal');
 }
 
@@ -408,7 +519,7 @@ export async function saveEdit() {
     const date = $('editDate').value;
     const category = $('editCategory').value;
     const isFixed = $('editIsFixed').checked;
-    const endDate = $('editEndDateInput').value;
+    let endDate = $('editEndDateInput').value;
     const originalGroupId = $('editOriginalGroupId').value || null;
 
     if (!name || !isPositiveFinite(value) || !isValidDateString(date)) {
@@ -420,50 +531,58 @@ export async function saveEdit() {
         return;
     }
     if (isFixed && !isValidDateString(endDate)) {
-        showToast('Informe a data final da conta fixa.', 'warning');
+        showToast('Informe a data final da repetição mensal.', 'warning');
         return;
     }
     if (isFixed && endDate < date) {
-        showToast('A data final precisa ser maior ou igual à data inicial.', 'warning');
-        return;
+        if (getMonthKeyFromDate(endDate) === getMonthKeyFromDate(date)) {
+            endDate = date;
+        } else {
+            showToast('A data final precisa ser maior ou igual à data de vencimento.', 'warning');
+            return;
+        }
     }
 
     const billsRef = getBillsCollection();
     showLoading();
     try {
         const billRef = billsRef.doc(billId);
-        const billDoc = await getDocSmart(billRef);
+        const memoryBill = state.currentBills.find((b) => b.id === billId);
+        let currentBill = memoryBill || null;
 
-        if (!billDoc.exists) {
-            closeEditModal();
-            showToast('Despesa não encontrada.', 'error');
-            return;
+        if (!currentBill) {
+            const billDoc = await getDocSmart(billRef);
+            if (!billDoc.exists) {
+                closeEditModal();
+                showToast('Despesa não encontrada.', 'error');
+                return;
+            }
+            currentBill = normalizeBillDoc(billDoc, state.currentMonth);
         }
 
-        const currentBill = normalizeBillDoc(billDoc, state.currentMonth);
         const nextMonth = getMonthKeyFromDate(date);
         const newDay = getDayFromDate(date);
         const touchedMonths = new Set([currentBill.month, nextMonth]);
 
         // 1. Despesa avulsa continua avulsa
         if (!currentBill.isFixed && !isFixed) {
-            const { queuedOffline } = await runFirestoreWrite(() =>
-                billRef.set(
-                    createBillPayload({
-                        name,
-                        value,
-                        category,
-                        paid: currentBill.paid,
-                        isFixed: false,
-                        originalGroupId: null,
-                        month: nextMonth,
-                        date,
-                        endDate: null
-                    })
-                )
-            );
-            await refreshLedgerForMonths(touchedMonths);
+            const payload = createBillPayload({
+                name,
+                value,
+                category,
+                paid: currentBill.paid,
+                isFixed: false,
+                originalGroupId: null,
+                month: nextMonth,
+                date,
+                endDate: null
+            });
+
+            applyLocalBillOperations([{ type: 'set', ref: billRef, data: payload }]);
             closeEditModal();
+
+            const { queuedOffline } = await runFirestoreWrite(() => billRef.set(payload));
+            await refreshLedgerForMonths(touchedMonths);
             showToast(queuedOffline ? 'Alteração salva no aparelho!' : 'Despesa atualizada!', 'success');
             return;
         }
@@ -517,10 +636,13 @@ export async function saveEdit() {
                 });
             });
 
+            state.fixedInstallmentMeta.set(newGroupId, Array.from(createdMonths).sort());
+            applyLocalBillOperations(ops);
+            closeEditModal();
+
             await commitBatchOperations(ops);
             refreshFixedInstallmentIndex();
             await refreshLedgerForMonths(touchedMonths);
-            closeEditModal();
             showToast(`Conta fixa configurada (${installments.length} parcelas).`, 'success');
             return;
         }
@@ -536,7 +658,7 @@ export async function saveEdit() {
         const allGroupItems = Array.from(mapById.values());
         const otherItems = allGroupItems.filter((x) => x.id !== billId);
 
-        // 3. Conta Fixa desmarcada (convertida em avulsa)
+        // 3. Conta Fixa desmarcada (convertida em avulsa — inclusive contas legadas de parcela única 1/1)
         if (currentBill.isFixed && !isFixed) {
             const futureItems = otherItems.filter((x) => x.bill.month > currentBill.month);
             const pastItems = otherItems
@@ -603,17 +725,24 @@ export async function saveEdit() {
                             });
                         }
                     });
+                    state.fixedInstallmentMeta.set(groupId, pastItems.map((x) => x.bill.month).sort());
+                } else {
+                    state.fixedInstallmentMeta.delete(groupId);
                 }
+            } else if (otherItems.length === 0) {
+                state.fixedInstallmentMeta.delete(groupId);
             }
+
+            applyLocalBillOperations(ops);
+            closeEditModal();
 
             await commitBatchOperations(ops);
             refreshFixedInstallmentIndex();
             await refreshLedgerForMonths(touchedMonths);
-            closeEditModal();
             showToast(
                 unfixChoice === 'remove_future' && futureItems.length > 0
                     ? `Conta convertida em avulsa e ${futureItems.length} parcela(s) futura(s) removida(s).`
-                    : 'Despesa desvinculada como avulsa!',
+                    : (otherItems.length === 0 ? 'Despesa atualizada!' : 'Despesa desvinculada como avulsa!'),
                 'success'
             );
             return;
@@ -771,7 +900,7 @@ export async function saveEdit() {
 
         const existingMonths = new Set(
             allGroupItems
-                .filter((x) => x.id !== billId)
+                .filter((x) => x.id !== billId && x.bill.month <= lastTargetMonth)
                 .map((x) => x.bill.month)
         );
         existingMonths.add(nextMonth);
@@ -805,10 +934,13 @@ export async function saveEdit() {
             });
         });
 
+        state.fixedInstallmentMeta.set(groupId, Array.from(existingMonths).sort());
+        applyLocalBillOperations(ops);
+        closeEditModal();
+
         await commitBatchOperations(ops);
         refreshFixedInstallmentIndex();
         await refreshLedgerForMonths(touchedMonths);
-        closeEditModal();
 
         if (orphanItemsBeyondEnd.length > 0) {
             showToast(`Conta fixa atualizada (${orphanItemsBeyondEnd.length} parcela(s) excedente(s) removida(s)).`, 'success');
@@ -844,6 +976,10 @@ export async function processIncome(isFixed) {
 
     showLoading();
     try {
+        state.lastIncome = value;
+        setLedgerMonthSlice(state.currentMonth, { income: value });
+        renderUI(state.currentBills, state.lastIncome, state.currentExtras);
+
         if (isFixed) {
             const incomeRef = getUserRef().collection('income');
             const lastMonth = addMonthsToMonthKey(state.currentMonth, 11);
@@ -905,13 +1041,14 @@ export function toggleExpenseForm(forceShow) {
 
 export function openExtraModal(extra = null) {
     const isEdit = Boolean(extra && extra.id);
-    $('extraEditId').value = isEdit ? extra.id : '';
-    $('extraEditId').dataset.prevMonth = isEdit && extra.date ? getMonthKeyFromDate(extra.date) : '';
-    $('extraNameInput').value = isEdit ? (extra.name || '') : '';
-    $('extraValueInput').value = isEdit ? (extra.value || '') : '';
+    const liveExtra = isEdit ? (state.currentExtras.find((e) => e.id === extra.id) || extra) : null;
+    $('extraEditId').value = isEdit ? liveExtra.id : '';
+    $('extraEditId').dataset.prevMonth = isEdit && liveExtra.date ? getMonthKeyFromDate(liveExtra.date) : '';
+    $('extraNameInput').value = isEdit ? (liveExtra.name || '') : '';
+    $('extraValueInput').value = isEdit ? (liveExtra.value || '') : '';
 
-    if (isEdit && isValidDateString(extra.date)) {
-        $('extraDateInput').value = extra.date;
+    if (isEdit && isValidDateString(liveExtra.date)) {
+        $('extraDateInput').value = liveExtra.date;
     } else {
         const now = new Date();
         const y = now.getFullYear();
@@ -961,22 +1098,36 @@ export async function addExtraIncome() {
     showLoading();
     try {
         const extrasRef = getUserRef().collection('extras');
+        const docRef = editId ? extrasRef.doc(editId) : extrasRef.doc();
+
+        // Atualização otimista imediata na lista de entradas extras
+        const mapExtras = new Map(state.currentExtras.map((e) => [e.id, { ...e }]));
+        if (targetMonth === state.currentMonth) {
+            mapExtras.set(docRef.id, { id: docRef.id, ...payload, pendingSync: !navigator.onLine });
+        } else {
+            mapExtras.delete(docRef.id);
+        }
+        state.currentExtras = Array.from(mapExtras.values());
+        setLedgerMonthSlice(state.currentMonth, {
+            extras: state.currentExtras.reduce((s, e) => s + e.value, 0)
+        });
+        renderUI(state.currentBills, state.lastIncome, state.currentExtras);
+        hideModal('extraIncomeModal');
+
         if (editId) {
-            const { queuedOffline } = await runFirestoreWrite(() => extrasRef.doc(editId).update(payload));
+            const { queuedOffline } = await runFirestoreWrite(() => docRef.update(payload));
             showToast(
                 queuedOffline ? 'Renda extra atualizada no aparelho!' : 'Renda extra atualizada!',
                 'success'
             );
         } else {
-            const newExtraRef = extrasRef.doc();
-            const { queuedOffline } = await runFirestoreWrite(() => newExtraRef.set(payload));
+            const { queuedOffline } = await runFirestoreWrite(() => docRef.set(payload));
             showToast(
                 queuedOffline ? 'Entrada salva no aparelho (sincronizará ao conectar)!' : 'Entrada adicionada com sucesso!',
                 'success'
             );
         }
         await refreshLedgerForMonths([targetMonth, ...(prevMonth ? [prevMonth] : [])]);
-        hideModal('extraIncomeModal');
     } catch (err) {
         console.error('Erro ao salvar renda extra:', err);
         showToast('Erro ao salvar renda extra.', 'error');
@@ -991,6 +1142,12 @@ export async function removeExtra(id, extraMonth = '') {
 
     showLoading();
     try {
+        state.currentExtras = state.currentExtras.filter((e) => e.id !== id);
+        setLedgerMonthSlice(state.currentMonth, {
+            extras: state.currentExtras.reduce((s, e) => s + e.value, 0)
+        });
+        renderUI(state.currentBills, state.lastIncome, state.currentExtras);
+
         await runFirestoreWrite(() => getUserRef().collection('extras').doc(id).delete());
         await refreshLedgerForMonths([extraMonth || state.currentMonth]);
         showToast('Entrada excluída.', 'success');

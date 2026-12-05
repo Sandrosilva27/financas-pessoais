@@ -1,11 +1,11 @@
-const CACHE_NAME = 'financas-static-v2.2';
+const CACHE_NAME = 'financas-static-v2.3';
 const VAPID_PUBLIC_KEY = 'BJ1sWtHHRQdhp7CxYcy6C-k8Kbzsz6rhXMJyUF_E20cA3qD-Rb51xAwNPdIJ0T_Fad3_eDgpriRhAZsA7vWPplg';
 
 const STATIC_ASSETS = [
     '/',
     '/index.html',
-    '/styles.css?v=2.2',
-    '/app.js?v=2.2',
+    '/styles.css?v=2.3',
+    '/app.js?v=2.3',
     '/js/config.js',
     '/js/utils.js',
     '/js/state.js',

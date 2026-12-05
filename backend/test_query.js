@@ -3,10 +3,15 @@ import { getFirestore } from 'firebase-admin/firestore';
 import { enviarNotificacao } from './pushService.js';
 import dotenv from 'dotenv';
 import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
 
-dotenv.config();
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+dotenv.config({ path: path.join(__dirname, '.env') });
 
-const serviceAccountPath = process.env.GOOGLE_APPLICATION_CREDENTIALS || './serviceAccountKey.json';
+const serviceAccountPath = process.env.GOOGLE_APPLICATION_CREDENTIALS
+    ? path.resolve(__dirname, process.env.GOOGLE_APPLICATION_CREDENTIALS)
+    : path.join(__dirname, 'serviceAccountKey.json');
 if (fs.existsSync(serviceAccountPath)) {
     const serviceAccount = JSON.parse(fs.readFileSync(serviceAccountPath, 'utf8'));
     initializeApp({ credential: cert(serviceAccount) });

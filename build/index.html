@@ -14,7 +14,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap">
-    <link rel="stylesheet" href="styles.css?v=2.2">
+    <link rel="stylesheet" href="styles.css?v=2.3">
     
     <!-- Lucide Icons (local p/ modo offline) -->
     <script defer src="vendor/lucide.min.js"></script>
@@ -24,7 +24,7 @@
     <script defer src="vendor/firebase-app-compat.js"></script>
     <script defer src="vendor/firebase-auth-compat.js"></script>
     <script defer src="vendor/firebase-firestore-compat.js"></script>
-    <script type="module" src="app.js?v=2.2"></script>
+    <script type="module" src="app.js?v=2.3"></script>
 </head>
 <body>
 
@@ -225,21 +225,25 @@
                 <div class="form-grid">
                     <input type="text" id="nameInput" placeholder="Descrição" class="full-width" maxlength="120">
                     <input type="number" id="valueInput" placeholder="Valor R$" min="0.01" step="0.01">
-                    <input type="date" id="dateInput">
+                    <div class="date-field-group">
+                        <span class="field-label">Vencimento</span>
+                        <input type="date" id="dateInput">
+                    </div>
                     <div class="category-row full-width">
                         <select id="categoryInput" aria-label="Categoria da despesa"></select>
                         <button type="button" id="btnManageCategories" class="btn-manage-cat" title="Gerenciar categorias personalizadas" aria-label="Gerenciar categorias">
                             <i data-lucide="tags"></i>
                         </button>
                     </div>
-                    <div class="fixed-toggle full-width">
-                        <label>
+                    <label class="fixed-toggle full-width" for="isFixed">
+                        <span class="fixed-toggle-label">
                             <i data-lucide="pin"></i>
-                            Conta Fixa?
-                        </label>
+                            Repetir mensalmente (Conta Fixa)?
+                        </span>
                         <input type="checkbox" id="isFixed">
-                    </div>
-                    <div id="endDateWrap" class="full-width" style="display:none;">
+                    </label>
+                    <div id="endDateWrap" class="full-width date-field-group" style="display:none;">
+                        <span class="field-label">Repetir até (data final)</span>
                         <input type="date" id="endDateInput">
                     </div>
                     <button id="btnAddBill" class="btn-add full-width">
@@ -306,22 +310,26 @@
         <input type="hidden" id="editOriginalGroupId">
         <input type="text" id="editName" placeholder="Descrição" maxlength="120">
         <input type="number" id="editValue" placeholder="Valor R$" min="0.01" step="0.01">
-        <input type="date" id="editDate">
+        <div class="date-field-group" style="margin-bottom: 10px;">
+            <span class="field-label">Data de vencimento</span>
+            <input type="date" id="editDate" style="margin-bottom: 0;">
+        </div>
         <div class="category-row full-width" style="margin-bottom: 10px;">
             <select id="editCategory" aria-label="Categoria da despesa"></select>
             <button type="button" id="btnManageCategoriesEdit" class="btn-manage-cat" title="Gerenciar categorias personalizadas" aria-label="Gerenciar categorias">
                 <i data-lucide="tags"></i>
             </button>
         </div>
-        <div class="fixed-toggle full-width" style="margin-bottom: 10px;">
-            <label>
+        <label class="fixed-toggle full-width" for="editIsFixed" style="margin-bottom: 10px;">
+            <span class="fixed-toggle-label">
                 <i data-lucide="pin"></i>
-                Conta Fixa?
-            </label>
+                Repetir mensalmente (Conta Fixa)?
+            </span>
             <input type="checkbox" id="editIsFixed">
-        </div>
-        <div id="editEndDateWrap" class="full-width" style="display:none; margin-bottom: 10px;">
-            <input type="date" id="editEndDateInput">
+        </label>
+        <div id="editEndDateWrap" class="full-width date-field-group" style="display:none; margin-bottom: 10px;">
+            <span class="field-label">Repetir até (data final)</span>
+            <input type="date" id="editEndDateInput" style="margin-bottom: 0;">
         </div>
         <button id="btnSaveEdit" class="btn-save">
             <i data-lucide="save"></i>

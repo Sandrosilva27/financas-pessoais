@@ -6,6 +6,10 @@ import { auth, PC_MODE_KEY } from './js/config.js';
 import {
     getTodayDateString,
     getBillDueStatus,
+    isValidDateString,
+    getMonthKeyFromDate,
+    getDayFromDate,
+    buildDateForMonth,
     parseMonthKey,
     addMonthsToMonthKey,
     normalizeBillDoc
@@ -475,7 +479,16 @@ function bindKeyboardShortcuts() {
 
 function registerOfflineServiceWorker() {
     if ('serviceWorker' in navigator) {
-        navigator.serviceWorker.register('/sw.js').catch(() => {});
+        const hadController = Boolean(navigator.serviceWorker.controller);
+        let refreshingBySw = false;
+        navigator.serviceWorker.addEventListener('controllerchange', () => {
+            if (!hadController || refreshingBySw) return;
+            refreshingBySw = true;
+            window.location.reload();
+        });
+        navigator.serviceWorker.register('/sw.js').then((reg) => {
+            reg.update().catch(() => {});
+        }).catch(() => {});
     }
 }
 
@@ -684,12 +697,53 @@ function bindEvents() {
     // Nova Despesa & Modal de Edição
     $('btnToggleExpenseForm').addEventListener('click', () => toggleExpenseForm());
     $('btnAddBill').addEventListener('click', addBill);
+
+    const suggestEndDateFromStart = (startVal) => {
+        if (!isValidDateString(startVal)) return '';
+        const targetMonth = addMonthsToMonthKey(getMonthKeyFromDate(startVal), 11);
+        return buildDateForMonth(targetMonth, getDayFromDate(startVal) || 1);
+    };
+
     $('isFixed').addEventListener('change', function () {
-        $('endDateWrap').style.display = this.checked ? 'block' : 'none';
+        $('endDateWrap').style.display = this.checked ? 'flex' : 'none';
+        if (this.checked) {
+            const startVal = $('dateInput').value;
+            if (isValidDateString(startVal) && (!$('endDateInput').value || $('endDateInput').value < startVal)) {
+                $('endDateInput').value = suggestEndDateFromStart(startVal);
+            }
+        } else {
+            $('endDateInput').value = '';
+        }
     });
+
+    $('dateInput').addEventListener('change', function () {
+        if ($('isFixed').checked && isValidDateString(this.value)) {
+            if (!$('endDateInput').value || $('endDateInput').value < this.value) {
+                $('endDateInput').value = suggestEndDateFromStart(this.value);
+            }
+        }
+    });
+
     $('editIsFixed').addEventListener('change', function () {
-        $('editEndDateWrap').style.display = this.checked ? 'block' : 'none';
+        $('editEndDateWrap').style.display = this.checked ? 'flex' : 'none';
+        if (this.checked) {
+            const startVal = $('editDate').value;
+            if (isValidDateString(startVal) && (!$('editEndDateInput').value || $('editEndDateInput').value < startVal)) {
+                $('editEndDateInput').value = suggestEndDateFromStart(startVal);
+            }
+        } else {
+            $('editEndDateInput').value = '';
+        }
     });
+
+    $('editDate').addEventListener('change', function () {
+        if ($('editIsFixed').checked && isValidDateString(this.value)) {
+            if ($('editEndDateInput').value && $('editEndDateInput').value < this.value) {
+                $('editEndDateInput').value = this.value;
+            }
+        }
+    });
+
     $('btnSaveEdit').addEventListener('click', saveEdit);
     $('btnCloseEdit').addEventListener('click', closeEditModal);
 

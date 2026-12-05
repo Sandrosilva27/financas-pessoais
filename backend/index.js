@@ -5,11 +5,16 @@ import dotenv from 'dotenv';
 import fs from 'fs';
 import http from 'http';
 import crypto from 'crypto';
+import path from 'path';
+import { fileURLToPath } from 'url';
 
-dotenv.config();
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+dotenv.config({ path: path.join(__dirname, '.env') });
 
 // ── Firebase Admin ──────────────────────────────────────────────────────────
-const serviceAccountPath = process.env.GOOGLE_APPLICATION_CREDENTIALS || './serviceAccountKey.json';
+const serviceAccountPath = process.env.GOOGLE_APPLICATION_CREDENTIALS
+    ? path.resolve(__dirname, process.env.GOOGLE_APPLICATION_CREDENTIALS)
+    : path.join(__dirname, 'serviceAccountKey.json');
 
 if (fs.existsSync(serviceAccountPath)) {
     const serviceAccount = JSON.parse(fs.readFileSync(serviceAccountPath, 'utf8'));
@@ -217,12 +222,16 @@ const verificarContas = async ({ forcarReenvio = false } = {}) => {
             const payload = {
                 title: tituloPush,
                 body: `${descricaoConta} ${alvo.texto}!`,
-                tag: `bill-${billId}-${hojeBRT}`,
+                tag: `bill-${billId}-${alvo.data}-${hojeBRT}`,
                 url: '/'
             };
 
+            // Inclui hash de data/tipo/valor/nome para que se o usuário reagendar ou editar a conta no dia,
+            // o alerta atualizado seja disparado imediatamente sem colidir com envios anteriores do mesmo dia.
+            const assinaturaEstadoConta = hashCurto(`${alvo.data}|${alvo.tipo}|${Number(value) || 0}|${name || ''}|${category || ''}`);
+
             for (const disp of dispositivos) {
-                const chaveEntrega = `${billId}_${hojeBRT}_${hashCurto(disp.sub.endpoint)}`;
+                const chaveEntrega = `${billId}_${assinaturaEstadoConta}_${hashCurto(disp.sub.endpoint)}`;
                 if (!forcarReenvio && enviadosHoje[chaveEntrega]) {
                     totalJaEnviadasHoje++;
                     continue;

@@ -29,7 +29,13 @@ try {
     // Ignora se já inicializado
 }
 
-db.enablePersistence({ synchronizeTabs: true })
+const isIOSRuntime =
+    typeof navigator !== 'undefined' &&
+    (/iPad|iPhone|iPod/.test(navigator.userAgent || '') ||
+        (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
+
+// No iOS/WebKit PWA usa persistência direta single-tab para evitar contenção de lock multi-abas no onSnapshot
+db.enablePersistence(isIOSRuntime ? undefined : { synchronizeTabs: true })
     .then(() => {
         persistenceState.enabled = true;
     })
