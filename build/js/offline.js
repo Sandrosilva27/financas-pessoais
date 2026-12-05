@@ -86,6 +86,15 @@ export function updateSyncBannerUI() {
         return;
     }
 
+    if (state.isSyncingFromServer) {
+        if (syncedBannerTimer) {
+            clearTimeout(syncedBannerTimer);
+            syncedBannerTimer = null;
+        }
+        setSyncBannerVisual('is-syncing', 'Sincronizando painel com a nuvem...', 'refresh-cw');
+        return;
+    }
+
     if (!syncedBannerTimer) {
         setSyncBannerVisual(null, '', '');
     }
@@ -110,7 +119,7 @@ export async function flushPendingWritesWhenOnline() {
 
 // ---- Smart Firestore Reads & Writes ----
 
-export async function getDocSmart(docRef) {
+export async function getDocSmart(docRef, { preferServer = false, timeoutMs = 8000 } = {}) {
     if (!navigator.onLine) {
         try {
             return await docRef.get({ source: 'cache' });
@@ -119,9 +128,10 @@ export async function getDocSmart(docRef) {
         }
     }
     try {
+        const readPromise = preferServer ? docRef.get({ source: 'server' }) : docRef.get();
         return await Promise.race([
-            docRef.get(),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('doc-timeout')), 2500))
+            readPromise,
+            new Promise((_, reject) => setTimeout(() => reject(new Error('doc-timeout')), timeoutMs))
         ]);
     } catch {
         try {
@@ -132,7 +142,7 @@ export async function getDocSmart(docRef) {
     }
 }
 
-export async function getQuerySmart(queryRef) {
+export async function getQuerySmart(queryRef, { preferServer = false, timeoutMs = 8000 } = {}) {
     if (!navigator.onLine) {
         try {
             return await queryRef.get({ source: 'cache' });
@@ -141,9 +151,10 @@ export async function getQuerySmart(queryRef) {
         }
     }
     try {
+        const readPromise = preferServer ? queryRef.get({ source: 'server' }) : queryRef.get();
         return await Promise.race([
-            queryRef.get(),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('query-timeout')), 2500))
+            readPromise,
+            new Promise((_, reject) => setTimeout(() => reject(new Error('query-timeout')), timeoutMs))
         ]);
     } catch {
         try {
@@ -386,7 +397,7 @@ export async function refreshLedgerForMonths(monthsIterable) {
  * Hidrata uma única vez por sessão o cache offline (IndexedDB), o razão mensal (monthlyLedger),
  * o índice de parcelas fixas e as configurações de perfil, evitando consultas repetidas.
  */
-export async function hydrateLedgerAndWarmCache({ force = false, onProfileDoc = null, onFixedMap = null } = {}) {
+export async function hydrateLedgerAndWarmCache({ force = false, preferServer = true, onProfileDoc = null, onFixedMap = null, onServerMonthData = null } = {}) {
     if (!state.userId) return;
     if (!force && state.ledgerHydratedForUid === state.userId) {
         syncAccumulatedDisplay();
@@ -406,14 +417,21 @@ export async function hydrateLedgerAndWarmCache({ force = false, onProfileDoc = 
     state.ledgerHydrationPromise = (async () => {
         try {
             const userRef = db.collection('users').doc(targetUid);
+            const readOpts = { preferServer: Boolean(preferServer && navigator.onLine), timeoutMs: 10000 };
             const [billsSnap, incomeSnap, extrasSnap, profileDoc] = await Promise.all([
-                getQuerySmart(userRef.collection('bills')),
-                getQuerySmart(userRef.collection('income')),
-                getQuerySmart(userRef.collection('extras')),
-                getDocSmart(userRef.collection('settings').doc('profile'))
+                getQuerySmart(userRef.collection('bills'), readOpts),
+                getQuerySmart(userRef.collection('income'), readOpts),
+                getQuerySmart(userRef.collection('extras'), readOpts),
+                getDocSmart(userRef.collection('settings').doc('profile'), readOpts)
             ]);
 
             if (state.userId !== targetUid) return;
+
+            const anyFromCache = Boolean(
+                (billsSnap.metadata && billsSnap.metadata.fromCache) ||
+                (incomeSnap.metadata && incomeSnap.metadata.fromCache) ||
+                (extrasSnap.metadata && extrasSnap.metadata.fromCache)
+            );
 
             const nextLedger = new Map();
             const getEntry = (m) => {
@@ -453,7 +471,9 @@ export async function hydrateLedgerAndWarmCache({ force = false, onProfileDoc = 
 
             state.monthlyLedger = nextLedger;
             state.ledgerReady = true;
-            state.ledgerHydratedForUid = targetUid;
+            if (!anyFromCache) {
+                state.ledgerHydratedForUid = targetUid;
+            }
             saveLedgerCacheLocally(targetUid);
             syncAccumulatedDisplay();
 
@@ -462,6 +482,9 @@ export async function hydrateLedgerAndWarmCache({ force = false, onProfileDoc = 
                 normalizedFixed.set(groupId, Array.from(setMonths).sort());
             }
             state.fixedInstallmentMeta = normalizedFixed;
+            if (!anyFromCache && onServerMonthData) {
+                onServerMonthData({ billsSnap, incomeSnap, extrasSnap });
+            }
             if (onFixedMap) onFixedMap(normalizedFixed);
             if (onProfileDoc && profileDoc && profileDoc.exists) {
                 onProfileDoc(profileDoc.data() || {});

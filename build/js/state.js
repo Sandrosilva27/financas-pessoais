@@ -34,6 +34,11 @@ export const state = {
     hasPendingIncome: false,
     hasPendingExtras: false,
     hasPendingBills: false,
+    incomeFromCache: false,
+    extrasFromCache: false,
+    billsFromCache: false,
+    isSyncingFromServer: false,
+    lastServerSyncAt: 0,
     hadOfflineQueue: false,
     optimisticBillOps: new Map(), // Map<billId, { token, type, data, month, updatedAt, settledAt, queuedOffline }>
     optimisticOpSeq: 0,

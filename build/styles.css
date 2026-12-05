@@ -1329,6 +1329,10 @@ select {
     height: 16px;
 }
 
+.btn-sync-now.is-spinning svg {
+    animation: spin 0.9s linear infinite;
+}
+
 .btn-privacy-link {
     margin-top: 14px;
     background: transparent;

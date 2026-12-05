@@ -2,7 +2,7 @@
    Controle Financeiro - Main ES Module Entrypoint
    ======================================== */
 
-import { auth, PC_MODE_KEY } from './js/config.js';
+import { auth, PC_MODE_KEY, persistenceReady } from './js/config.js';
 import {
     getTodayDateString,
     getBillDueStatus,
@@ -100,6 +100,15 @@ function clearSensitiveUI() {
     state.ledgerHydrationPromise = null;
     state.fixedInstallmentMeta.clear();
     state.optimisticBillOps.clear();
+    state.incomeFromCache = false;
+    state.extrasFromCache = false;
+    state.billsFromCache = false;
+    state.isSyncingFromServer = false;
+    state.lastServerSyncAt = 0;
+    if (cacheFallbackTimer) {
+        clearTimeout(cacheFallbackTimer);
+        cacheFallbackTimer = null;
+    }
     state.customCategories = [];
     state.statusFilter = 'all';
     state.categoryFilter = 'all';
@@ -139,17 +148,27 @@ function showLoginScreen() {
     });
 }
 
-function showAppScreen() {
+async function showAppScreen() {
     $('login-screen').style.display = 'none';
     $('app').style.display = 'block';
     updateSyncBannerUI();
     state.customCategories = loadCustomCategoriesLocally(state.userId);
     syncCategorySelects();
+
+    const targetUid = state.userId;
+    await Promise.race([
+        persistenceReady,
+        new Promise((resolve) => setTimeout(resolve, 1500))
+    ]);
+    if (state.userId !== targetUid) return;
+
     loadProfileSettings();
     startRealtime();
     hydrateLedgerAndWarmCache({
+        preferServer: true,
         onProfileDoc: applyProfileData,
-        onFixedMap: () => renderUI(state.currentBills, state.lastIncome, state.currentExtras)
+        onFixedMap: () => renderUI(state.currentBills, state.lastIncome, state.currentExtras),
+        onServerMonthData: (data) => applyServerMonthDocs(state.currentMonth, data)
     });
     syncDevicePushSubscriptionSilently();
     if (navigator.onLine) {
@@ -261,10 +280,179 @@ auth.onAuthStateChanged((user) => {
 });
 
 // ==========================================
-//  REALTIME LISTENERS
+//  REALTIME LISTENERS & SERVER RECONCILIATION
 // ==========================================
 
+let cacheFallbackTimer = null;
+let serverSyncPromise = null;
+
+function applyServerMonthDocs(monthKey, { billsSnap, incomeSnap, extrasSnap }) {
+    if (!state.userId || state.currentMonth !== monthKey) return;
+
+    if (incomeSnap && !state.hasPendingIncome) {
+        const incDoc = incomeSnap.docs.find((d) => d.id === monthKey);
+        state.lastIncome = incDoc ? (Number(incDoc.data().value) || 0) : 0;
+        state.incomeFromCache = false;
+        setLedgerMonthSlice(monthKey, { income: state.lastIncome });
+    }
+
+    if (extrasSnap && !state.hasPendingExtras) {
+        state.currentExtras = extrasSnap.docs
+            .filter((doc) => {
+                const data = doc.data();
+                const m = /^\d{4}-\d{2}$/.test(data.month || '')
+                    ? data.month
+                    : (isValidDateString(data.date) ? getMonthKeyFromDate(data.date) : '');
+                return m === monthKey;
+            })
+            .map((doc) => ({
+                id: doc.id,
+                name: doc.data().name || 'Renda Extra',
+                value: Number(doc.data().value) || 0,
+                date: doc.data().date,
+                month: doc.data().month || monthKey,
+                pendingSync: false
+            }));
+        state.extrasFromCache = false;
+        setLedgerMonthSlice(monthKey, { extras: state.currentExtras.reduce((s, e) => s + e.value, 0) });
+    }
+
+    if (billsSnap) {
+        const monthBills = billsSnap.docs
+            .map((doc) => normalizeBillDoc(doc, monthKey))
+            .filter((b) => b.month === monthKey);
+        state.currentBills = mergeOptimisticBillsWithSnapshot(monthBills, monthKey);
+        state.billsFromCache = false;
+        setLedgerMonthSlice(monthKey, { bills: state.currentBills.reduce((s, b) => s + b.value, 0) });
+        syncCategorySelects();
+    }
+
+    state.lastServerSyncAt = Date.now();
+    renderUI(state.currentBills, state.lastIncome, state.currentExtras);
+    updateSyncBannerUI();
+}
+
+async function syncCurrentMonthFromServer({ force = false, silent = true } = {}) {
+    if (!state.userId) return false;
+    if (!navigator.onLine) {
+        if (!silent) showToast('Sem conexão com a internet no momento.', 'warning');
+        return false;
+    }
+    if (!force && Date.now() - state.lastServerSyncAt < 15000) {
+        return false;
+    }
+    if (serverSyncPromise) {
+        return serverSyncPromise;
+    }
+
+    const targetUid = state.userId;
+    const requestedMonth = state.currentMonth;
+    const syncBtn = $('btnManualSync');
+
+    state.isSyncingFromServer = true;
+    if (syncBtn) syncBtn.classList.add('is-spinning');
+    updateSyncBannerUI();
+
+    serverSyncPromise = (async () => {
+        try {
+            const timeoutPromise = new Promise((_, reject) =>
+                setTimeout(() => reject(new Error('server-sync-timeout')), 10000)
+            );
+            const [incomeDoc, extrasSnap, billsSnap] = await Promise.race([
+                Promise.all([
+                    getUserRef().collection('income').doc(requestedMonth).get({ source: 'server' }),
+                    getUserRef().collection('extras').where('month', '==', requestedMonth).get({ source: 'server' }),
+                    getBillsCollection().where('month', '==', requestedMonth).get({ source: 'server' })
+                ]),
+                timeoutPromise
+            ]);
+
+            if (state.userId !== targetUid || state.currentMonth !== requestedMonth) {
+                return false;
+            }
+
+            if (!state.hasPendingIncome) {
+                state.lastIncome = incomeDoc.exists ? (Number(incomeDoc.data().value) || 0) : 0;
+                state.incomeFromCache = false;
+                setLedgerMonthSlice(requestedMonth, { income: state.lastIncome });
+            }
+
+            if (!state.hasPendingExtras) {
+                state.currentExtras = extrasSnap.docs.map((doc) => ({
+                    id: doc.id,
+                    name: doc.data().name || 'Renda Extra',
+                    value: Number(doc.data().value) || 0,
+                    date: doc.data().date,
+                    month: doc.data().month || requestedMonth,
+                    pendingSync: false
+                }));
+                state.extrasFromCache = false;
+                setLedgerMonthSlice(requestedMonth, { extras: state.currentExtras.reduce((s, e) => s + e.value, 0) });
+            }
+
+            const serverBills = billsSnap.docs.map((doc) => normalizeBillDoc(doc, requestedMonth));
+            state.currentBills = mergeOptimisticBillsWithSnapshot(serverBills, requestedMonth);
+            state.billsFromCache = false;
+            setLedgerMonthSlice(requestedMonth, { bills: state.currentBills.reduce((s, b) => s + b.value, 0) });
+            syncCategorySelects();
+
+            state.lastServerSyncAt = Date.now();
+            renderUI(state.currentBills, state.lastIncome, state.currentExtras);
+            return true;
+        } catch (err) {
+            console.warn('Falha ao sincronizar mês com o servidor:', err);
+            if (!silent) {
+                showToast('Não foi possível sincronizar com a nuvem agora.', 'warning');
+            }
+            return false;
+        } finally {
+            state.isSyncingFromServer = false;
+            if (syncBtn) syncBtn.classList.remove('is-spinning');
+            serverSyncPromise = null;
+            updateSyncBannerUI();
+        }
+    })();
+
+    return serverSyncPromise;
+}
+
+async function handleManualSync() {
+    if (!state.userId) return;
+    if (!navigator.onLine) {
+        showToast('Sem conexão com a internet no momento.', 'warning');
+        return;
+    }
+
+    const syncBtn = $('btnManualSync');
+    if (syncBtn) syncBtn.classList.add('is-spinning');
+    try {
+        await flushPendingWritesWhenOnline();
+        const [monthOk] = await Promise.all([
+            syncCurrentMonthFromServer({ force: true, silent: false }),
+            hydrateLedgerAndWarmCache({
+                force: true,
+                preferServer: true,
+                onProfileDoc: applyProfileData,
+                onFixedMap: () => renderUI(state.currentBills, state.lastIncome, state.currentExtras),
+                onServerMonthData: (data) => applyServerMonthDocs(state.currentMonth, data)
+            })
+        ]);
+        startRealtime({ keepCurrentData: true });
+        if (monthOk) {
+            showToast('Painel sincronizado com a nuvem!', 'success');
+        }
+    } finally {
+        if (syncBtn && !state.isSyncingFromServer) {
+            syncBtn.classList.remove('is-spinning');
+        }
+    }
+}
+
 function stopRealtime() {
+    if (cacheFallbackTimer) {
+        clearTimeout(cacheFallbackTimer);
+        cacheFallbackTimer = null;
+    }
     if (state.renderFrameId) {
         cancelAnimationFrame(state.renderFrameId);
         state.renderFrameId = null;
@@ -275,6 +463,9 @@ function stopRealtime() {
     state.hasPendingIncome = false;
     state.hasPendingExtras = false;
     state.hasPendingBills = false;
+    state.incomeFromCache = false;
+    state.extrasFromCache = false;
+    state.billsFromCache = false;
 }
 
 function startRealtime({ keepCurrentData = false } = {}) {
@@ -288,9 +479,29 @@ function startRealtime({ keepCurrentData = false } = {}) {
     }
 
     const requestedMonth = state.currentMonth;
+    let receivedIncomeServer = false;
+    let receivedExtrasServer = false;
+    let receivedBillsServer = false;
+
+    const markServerFreshness = () => {
+        if (receivedIncomeServer && receivedExtrasServer && receivedBillsServer) {
+            state.lastServerSyncAt = Date.now();
+            if (cacheFallbackTimer) {
+                clearTimeout(cacheFallbackTimer);
+                cacheFallbackTimer = null;
+            }
+        }
+    };
 
     if (navigator.onLine) {
         ensureFixedBillsMaterialized().catch(() => {});
+        cacheFallbackTimer = setTimeout(() => {
+            cacheFallbackTimer = null;
+            if (!state.userId || state.currentMonth !== requestedMonth || !navigator.onLine) return;
+            if (!receivedIncomeServer || !receivedExtrasServer || !receivedBillsServer || state.incomeFromCache || state.extrasFromCache || state.billsFromCache) {
+                syncCurrentMonthFromServer({ force: true, silent: true });
+            }
+        }, 2000);
     }
 
     // Saldo acumulado instantâneo a partir do razão mensal em memória (zero releituras de histórico)
@@ -312,6 +523,11 @@ function startRealtime({ keepCurrentData = false } = {}) {
             if (state.currentMonth !== requestedMonth) return;
             const hadPending = state.hasPendingIncome;
             state.hasPendingIncome = Boolean(doc.metadata && doc.metadata.hasPendingWrites);
+            state.incomeFromCache = Boolean(doc.metadata && doc.metadata.fromCache);
+            if (!state.incomeFromCache) {
+                receivedIncomeServer = true;
+                markServerFreshness();
+            }
             if (state.hasPendingIncome) state.hadOfflineQueue = true;
             if (hadPending && !state.hasPendingIncome && navigator.onLine && !hasUnsyncedChanges()) {
                 showSyncedBannerBriefly();
@@ -327,6 +543,11 @@ function startRealtime({ keepCurrentData = false } = {}) {
             if (state.currentMonth !== requestedMonth) return;
             const hadPending = state.hasPendingExtras;
             state.hasPendingExtras = Boolean(snapshot.metadata && snapshot.metadata.hasPendingWrites);
+            state.extrasFromCache = Boolean(snapshot.metadata && snapshot.metadata.fromCache);
+            if (!state.extrasFromCache) {
+                receivedExtrasServer = true;
+                markServerFreshness();
+            }
             if (state.hasPendingExtras) state.hadOfflineQueue = true;
             if (hadPending && !state.hasPendingExtras && navigator.onLine && !hasUnsyncedChanges()) {
                 showSyncedBannerBriefly();
@@ -350,6 +571,11 @@ function startRealtime({ keepCurrentData = false } = {}) {
             if (state.currentMonth !== requestedMonth) return;
             const hadPending = state.hasPendingBills;
             state.hasPendingBills = Boolean(snapshot.metadata && snapshot.metadata.hasPendingWrites);
+            state.billsFromCache = Boolean(snapshot.metadata && snapshot.metadata.fromCache);
+            if (!state.billsFromCache) {
+                receivedBillsServer = true;
+                markServerFreshness();
+            }
             if (state.hasPendingBills) state.hadOfflineQueue = true;
             if (hadPending && !state.hasPendingBills && navigator.onLine && !hasUnsyncedChanges()) {
                 showSyncedBannerBriefly();
@@ -551,6 +777,7 @@ function bindEvents() {
     }
 
     // Privacidade / LGPD, Push & Ocultar Valores
+    if ($('btnManualSync')) $('btnManualSync').addEventListener('click', handleManualSync);
     if ($('btnPushHeader')) $('btnPushHeader').addEventListener('click', togglePushConsent);
     if ($('btnToggleHideValues')) $('btnToggleHideValues').addEventListener('click', toggleHideValues);
     if ($('btnPrivacy')) $('btnPrivacy').addEventListener('click', openPrivacyModal);
@@ -634,6 +861,7 @@ function bindEvents() {
             if (navigator.onLine) {
                 flushPendingWritesWhenOnline();
                 syncDevicePushSubscriptionSilently();
+                syncCurrentMonthFromServer({ force: false, silent: true });
                 if ('serviceWorker' in navigator) {
                     navigator.serviceWorker.getRegistration('/sw.js')
                         .then((reg) => { if (reg) return reg.update(); })
@@ -643,13 +871,31 @@ function bindEvents() {
             if (lastHiddenAt && Date.now() - lastHiddenAt > 30000) {
                 lastHiddenAt = 0;
                 startRealtime({ keepCurrentData: true });
+                if (navigator.onLine) {
+                    hydrateLedgerAndWarmCache({
+                        force: true,
+                        preferServer: true,
+                        onProfileDoc: applyProfileData,
+                        onFixedMap: () => renderUI(state.currentBills, state.lastIncome, state.currentExtras),
+                        onServerMonthData: (data) => applyServerMonthDocs(state.currentMonth, data)
+                    });
+                }
             }
+        }
+    });
+
+    window.addEventListener('focus', () => {
+        if (state.userId && navigator.onLine) {
+            syncCurrentMonthFromServer({ force: false, silent: true });
         }
     });
 
     window.addEventListener('pageshow', (e) => {
         if (e.persisted && state.userId) {
             startRealtime({ keepCurrentData: true });
+            if (navigator.onLine) {
+                syncCurrentMonthFromServer({ force: true, silent: true });
+            }
             updateSyncBannerUI();
         }
     });
@@ -662,9 +908,13 @@ function bindEvents() {
         updateSyncBannerUI();
         if (state.userId) {
             flushPendingWritesWhenOnline();
+            syncCurrentMonthFromServer({ force: true, silent: true });
             hydrateLedgerAndWarmCache({
+                force: true,
+                preferServer: true,
                 onProfileDoc: applyProfileData,
-                onFixedMap: () => renderUI(state.currentBills, state.lastIncome, state.currentExtras)
+                onFixedMap: () => renderUI(state.currentBills, state.lastIncome, state.currentExtras),
+                onServerMonthData: (data) => applyServerMonthDocs(state.currentMonth, data)
             });
             ensureFixedBillsMaterialized().catch(() => {});
             syncDevicePushSubscriptionSilently();

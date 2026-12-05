@@ -22,9 +22,13 @@ export const persistenceState = {
     enabled: false
 };
 
-// Cache local ilimitado (IndexedDB) para funcionamento completo offline e sincronização automática
+// Cache local ilimitado (IndexedDB) + transporte long-polling resiliente para sync em tempo real entre dispositivos
 try {
-    db.settings({ cacheSizeBytes: firebase.firestore.CACHE_SIZE_UNLIMITED });
+    db.settings({
+        cacheSizeBytes: firebase.firestore.CACHE_SIZE_UNLIMITED,
+        experimentalForceLongPolling: true,
+        useFetchStreams: false
+    });
 } catch {
     // Ignora se já inicializado
 }
@@ -35,13 +39,15 @@ const isIOSRuntime =
         (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1));
 
 // No iOS/WebKit PWA usa persistência direta single-tab para evitar contenção de lock multi-abas no onSnapshot
-db.enablePersistence(isIOSRuntime ? undefined : { synchronizeTabs: true })
+export const persistenceReady = db
+    .enablePersistence(isIOSRuntime ? undefined : { synchronizeTabs: true })
     .then(() => {
         persistenceState.enabled = true;
     })
-    .catch(() => {
+    .catch((err) => {
         // Múltiplas abas sem suporte ou navegação privada sem IndexedDB
         persistenceState.enabled = false;
+        console.warn('Persistência offline indisponível:', err && err.code ? err.code : err);
     });
 
 export const DEFAULT_CATEGORIES = [

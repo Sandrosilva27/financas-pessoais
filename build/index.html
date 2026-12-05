@@ -14,7 +14,7 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap">
-    <link rel="stylesheet" href="styles.css?v=2.4">
+    <link rel="stylesheet" href="styles.css?v=2.5">
     
     <!-- Lucide Icons (local p/ modo offline) -->
     <script defer src="vendor/lucide.min.js"></script>
@@ -24,7 +24,7 @@
     <script defer src="vendor/firebase-app-compat.js"></script>
     <script defer src="vendor/firebase-auth-compat.js"></script>
     <script defer src="vendor/firebase-firestore-compat.js"></script>
-    <script type="module" src="app.js?v=2.4"></script>
+    <script type="module" src="app.js?v=2.5"></script>
 </head>
 <body>
 
@@ -88,6 +88,9 @@
                 <input type="checkbox" id="pcModeToggle">
                 <span class="slider"></span>
             </label>
+            <button id="btnManualSync" class="btn-privacy btn-sync-now" title="Sincronizar dados com a nuvem agora" aria-label="Sincronizar dados com a nuvem">
+                <i data-lucide="refresh-cw"></i>
+            </button>
             <button id="btnPushHeader" class="btn-privacy btn-push-status" title="Ativar alertas de vencimento neste aparelho" aria-label="Notificações Push neste aparelho">
                 <i data-lucide="bell-off"></i>
             </button>
